@@ -1,6 +1,8 @@
 """
 ZKTeco PDF Report Upload, Inspection, Reprocessing, and Approval API views.
 """
+import logging
+
 from django.core.files.base import ContentFile
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -30,7 +32,27 @@ from .serializers import (
     ReportProcessingJobSerializer,
     UploadedReportSerializer,
 )
+from .services import execute_report_processing
 from .tasks import process_uploaded_report_task
+
+logger = logging.getLogger(__name__)
+
+
+def _dispatch_report_processing(report_id: int, actor_id: int) -> None:
+    """
+    Dispatch report extraction to Celery worker when available; if the message broker
+    is temporarily unreachable or misconfigured, fall back synchronously so offline
+    PDF report uploads never fail with HTTP 500.
+    """
+    try:
+        process_uploaded_report_task.delay(report_id, actor_id)
+    except Exception as exc:
+        logger.warning(
+            "Celery broker dispatch failed for report %s (%s); executing synchronously.",
+            report_id,
+            exc,
+        )
+        execute_report_processing(report_id=report_id, triggered_by_id=actor_id)
 
 
 class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
@@ -108,8 +130,8 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
         )
 
         # Trigger Celery task (executes eagerly in local/test when CELERY_TASK_ALWAYS_EAGER=True,
-        # or asynchronously on Celery Redis worker in Docker production).
-        process_uploaded_report_task.delay(report.id, request.user.id)
+        # asynchronously on Celery Redis worker in Docker production, or synchronously if broker fails).
+        _dispatch_report_processing(report.id, request.user.id)
         report.refresh_from_db()
         return Response(UploadedReportSerializer(report).data, status=status.HTTP_201_CREATED)
 
@@ -119,7 +141,7 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
         report: UploadedReport = self.get_object()
         report.status = "QUEUED"
         report.save(update_fields=["status", "updated_at"])
-        process_uploaded_report_task.delay(report.id, request.user.id)
+        _dispatch_report_processing(report.id, request.user.id)
         report.refresh_from_db()
         record_audit(
             actor=request.user,

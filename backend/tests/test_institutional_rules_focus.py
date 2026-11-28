@@ -279,3 +279,69 @@ def test_operational_subsections_team_leads_historical_schedules_and_non_destruc
     assert exc.version == 2
     assert len(exc.amendment_history) == 1
     assert client.delete(f"/api/operations/exceptions/{exc.id}/").status_code == 403
+
+
+@pytest.mark.django_db
+def test_docker_redis_kombu_compatibility_upload_fallback_and_tbc_logo_reports(monkeypatch):
+    """
+    Regression test for Windows Docker Redis/Kombu compatibility, synchronous broker fallback on
+    PDF upload, and official TBC logo embedding in PDF & Excel institutional exports.
+    """
+    from django.contrib.auth import get_user_model
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.core.management import call_command
+    from kombu import Connection
+    from rest_framework.test import APIClient
+    from apps.analytics.reports import TBC_LOGO_PATH, render_report_excel, render_report_pdf
+    from samples.generate_sample_zkteco_pdf import build_sample_zkteco_pdf_bytes
+    import apps.biometrics.views as bio_views
+
+    UserModel = get_user_model()
+
+    # 1. Verify Kombu Redis transport initializes without VersionMismatch (requires redis>=6.1.0)
+    conn = Connection("redis://localhost:6379/0")
+    ch_cls = conn.transport.Channel
+    ch = ch_cls.__new__(ch_cls)
+    assert ch._get_client() is not None
+
+    # 2. Verify PDF upload succeeds (201) via synchronous fallback even if Celery broker fails
+    call_command("seed_dev_data")
+    it_admin = UserModel.objects.get(username="baraka.kileo")
+    client = APIClient()
+    client.force_authenticate(user=it_admin)
+
+    def _broken_delay(*args, **kwargs):
+        raise RuntimeError("Simulated broker outage")
+
+    monkeypatch.setattr(bio_views.process_uploaded_report_task, "delay", _broken_delay)
+
+    pdf_bytes = build_sample_zkteco_pdf_bytes()
+    # Slightly pad trailing comment so SHA256 differs from seeded report
+    unique_pdf = pdf_bytes + b"\n% TBC fallback verification\n"
+    upload_file = SimpleUploadedFile("fallback_zkteco.pdf", unique_pdf, content_type="application/pdf")
+    res = client.post("/api/biometrics/reports/upload/", {"file": upload_file}, format="multipart")
+    assert res.status_code == 201
+    assert res.data["status"] in {"SUCCESS", "REQUIRES_VERIFICATION"}
+    assert res.data["summary"]["rows_extracted"] >= 100
+
+    # 3. Verify official TBC logo asset exists and embeds cleanly in PDF & Excel institutional reports
+    assert TBC_LOGO_PATH.exists()
+    sample_payload = {
+        "metadata": {
+            "title": "Institutional Monthly Attendance Report",
+            "period_label": "2026-11",
+            "unit_label": "All TBC Units",
+            "office_label": "Mikocheni & Tazara",
+            "generated_at": "2026-11-28T05:00:00Z",
+            "generated_by": "neema.mwakasege",
+        },
+        "summary": {"total_records": 125, "on_time": 92},
+        "columns": ["Employee", "Unit", "Status"],
+        "rows": [["Salma Bakari", "Broadcasting Operations Team", "ON_TIME"]],
+    }
+    pdf_out = render_report_pdf(sample_payload)
+    xlsx_out = render_report_excel(sample_payload)
+    assert pdf_out.startswith(b"%PDF")
+    assert len(pdf_out) > 5000
+    assert len(xlsx_out) > 5000
+

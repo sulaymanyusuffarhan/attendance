@@ -95,8 +95,27 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
           }}
         >
           <div>
-            <span className="brand-badge">TANZANIA BROADCASTING CORPORATION</span>
-            <h1 style={{ fontSize: "24px", margin: "10px 0 8px", lineHeight: 1.25 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "14px", marginBottom: "14px" }}>
+              <img
+                src="/tbc-logo.png"
+                alt="Tanzania Broadcasting Corporation (TBC) — Ukweli na Uhakika"
+                style={{
+                  width: "84px",
+                  height: "auto",
+                  borderRadius: "10px",
+                  boxShadow: "0 6px 18px rgba(0, 0, 0, 0.35)",
+                  background: "#000000",
+                  padding: "4px",
+                }}
+              />
+              <div>
+                <span className="brand-badge">TANZANIA BROADCASTING CORPORATION</span>
+                <div style={{ fontSize: "12px", fontWeight: 700, letterSpacing: "0.04em", marginTop: "6px", color: "#fde047" }}>
+                  UKWELI NA UHAKIKA
+                </div>
+              </div>
+            </div>
+            <h1 style={{ fontSize: "23px", margin: "6px 0 8px", lineHeight: 1.25 }}>
               TBC Attendance Intelligence &amp; HR Monitoring System
             </h1>
             <p style={{ fontSize: "13.5px", opacity: 0.9, marginBottom: "20px" }}>
@@ -264,9 +283,16 @@ export function ForcePasswordChangeScreen({
   return (
     <div className="modal-backdrop" style={{ background: "#0f172a" }}>
       <form className="modal-panel" onSubmit={handleChange} style={{ maxWidth: 480 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-          <KeyRound size={22} color="#0b3d91" />
-          <h2 style={{ margin: 0, fontSize: 19 }}>Mandatory First-Login Password Update</h2>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
+          <img
+            src="/tbc-logo.png"
+            alt="TBC Logo"
+            style={{ width: 52, height: "auto", borderRadius: 8, background: "#000", padding: 3 }}
+          />
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <KeyRound size={20} color="#0b3d91" />
+            <h2 style={{ margin: 0, fontSize: 18 }}>Mandatory First-Login Password Update</h2>
+          </div>
         </div>
         <p style={{ fontSize: 13, color: "#475569", marginTop: 0 }}>
           Welcome, <strong>{user.full_name || user.username}</strong>. For institutional security, you must replace your one-time temporary password (minimum 10 characters) before accessing TBC-AIHRMS.

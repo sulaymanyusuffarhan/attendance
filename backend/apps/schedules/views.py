@@ -149,9 +149,13 @@ class WeeklyShiftPlanViewSet(viewsets.ModelViewSet):
     filterset_fields = ["organizational_unit", "week_start_date", "status"]
 
     def get_queryset(self):
-        qs = WeeklyShiftPlan.objects.select_related(
-            "organizational_unit", "created_by", "published_by"
-        ).annotate(assignment_count=Count("assignments"))
+        qs = (
+            WeeklyShiftPlan.objects.select_related(
+                "organizational_unit", "created_by", "published_by"
+            )
+            .annotate(assignment_count=Count("assignments"))
+            .order_by("-week_start_date", "-id")
+        )
         scope = get_user_scope(self.request.user)
         if scope.is_institutional:
             return qs
