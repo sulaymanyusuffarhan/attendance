@@ -178,8 +178,16 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
 
         {reportPreview && (
           <div className="md-card">
-            <div className="md-card-header">
+            <div className="md-card-header" style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <img
+                src="/tbc-logo.png"
+                alt="TBC Official Logo"
+                style={{ width: 58, height: "auto", borderRadius: 8, background: "#000", padding: 3 }}
+              />
               <div>
+                <div style={{ fontSize: 11, fontWeight: 700, color: "#0b3d91", letterSpacing: "0.04em" }}>
+                  TANZANIA BROADCASTING CORPORATION (TBC) — UKWELI NA UHAKIKA
+                </div>
                 <h3 className="md-card-title">{reportPreview.metadata.title}</h3>
                 <p className="md-card-subtitle">
                   Period: {reportPreview.metadata.period_label} • Scope: {reportPreview.metadata.unit_label} • Office: {reportPreview.metadata.office_label}

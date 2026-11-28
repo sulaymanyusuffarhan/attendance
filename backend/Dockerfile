@@ -7,7 +7,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     libpq5 \
     netcat-openbsd \
-    && rm -rf /var/lib/apt/lists/*
+    gosu \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r tbcapp && useradd -r -g tbcapp -d /app -s /sbin/nologin tbcapp
 
 WORKDIR /app
 
@@ -18,7 +20,8 @@ RUN pip install --no-cache-dir --upgrade pip && \
 COPY . /app
 
 RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh && \
-    mkdir -p /app/media /app/staticfiles
+    mkdir -p /app/media /app/staticfiles && \
+    chown -R tbcapp:tbcapp /app
 
 EXPOSE 8000
 

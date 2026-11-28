@@ -111,8 +111,24 @@ export default function TBCAIHrmsWorkspace() {
 
   if (booting) {
     return (
-      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", color: "#0b3d91", fontWeight: 600 }}>
-        Initializing TBC Attendance Intelligence &amp; HR Monitoring System…
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          color: "#0b3d91",
+          fontWeight: 600,
+        }}
+      >
+        <img
+          src="/tbc-logo.png"
+          alt="Tanzania Broadcasting Corporation (TBC)"
+          style={{ width: 92, height: "auto", borderRadius: 12, boxShadow: "0 8px 24px rgba(15, 23, 42, 0.18)" }}
+        />
+        <div>Initializing TBC Attendance Intelligence &amp; HR Monitoring System…</div>
       </div>
     );
   }
@@ -139,10 +155,25 @@ export default function TBCAIHrmsWorkspace() {
     <div className="app-shell">
       {/* Permission-Aware Navigation Drawer */}
       <aside className={`nav-drawer ${drawerOpen ? "open" : ""}`} aria-label="Main Institutional Navigation">
-        <div className="brand-header">
-          <div className="brand-badge">TBC • MIKOCHENI &amp; TAZARA</div>
-          <h1 className="brand-title">TBC-AIHRMS</h1>
-          <p className="brand-subtitle">Attendance Intelligence &amp; HR Monitoring</p>
+        <div className="brand-header" style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <img
+            src="/tbc-logo.png"
+            alt="TBC — Ukweli na Uhakika"
+            style={{
+              width: 54,
+              height: "auto",
+              borderRadius: 8,
+              background: "#000000",
+              padding: 3,
+              flexShrink: 0,
+              boxShadow: "0 4px 10px rgba(0,0,0,0.22)",
+            }}
+          />
+          <div>
+            <div className="brand-badge">TBC • MIKOCHENI &amp; TAZARA</div>
+            <h1 className="brand-title" style={{ marginTop: 4 }}>TBC-AIHRMS</h1>
+            <p className="brand-subtitle">Ukweli na Uhakika • HR Intelligence</p>
+          </div>
         </div>
 
         <nav className="nav-list">

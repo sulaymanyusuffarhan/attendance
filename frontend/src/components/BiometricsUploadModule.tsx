@@ -67,6 +67,22 @@ export function BiometricsUploadModule({ user }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  async function waitForReportCompletion(initial: any): Promise<any> {
+    let current = initial;
+    for (let attempt = 0; attempt < 15; attempt += 1) {
+      if (current.status !== "QUEUED" && current.status !== "PROCESSING") {
+        return current;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+      try {
+        current = await apiFetch(`/api/biometrics/reports/${initial.id}/`);
+      } catch {
+        break;
+      }
+    }
+    return current;
+  }
+
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedFile) return;
@@ -80,12 +96,13 @@ export function BiometricsUploadModule({ user }: Props) {
         method: "POST",
         body: fd,
       });
+      const completed = await waitForReportCompletion(created);
       setMessage(
-        `Uploaded & processed '${created.original_filename}' (${created.summary?.rows_extracted || 0} rows extracted).`
+        `Uploaded & processed '${completed.original_filename}' (${completed.summary?.rows_extracted ?? 0} rows extracted — status: ${completed.status}).`
       );
       setSelectedFile(null);
       await loadAll();
-      await inspectReport(created);
+      await inspectReport(completed);
     } catch (err: any) {
       setError(err?.message || "Upload failed.");
     } finally {
