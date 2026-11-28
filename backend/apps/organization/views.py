@@ -44,6 +44,7 @@ from .services import (
     create_employee_and_account,
     generate_employee_import_template_bytes,
     resolve_unit_lineage,
+    sync_unit_leader_role,
     transfer_employee,
 )
 
@@ -77,6 +78,7 @@ class OrganizationalUnitViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("You can only create operational subdivisions beneath units in your scope.")
 
         unit = serializer.save()
+        sync_unit_leader_role(unit, actor=self.request.user)
         if unit.parent_id:
             OrganizationalRelationship.objects.get_or_create(
                 parent_unit_id=unit.parent_id,
@@ -113,6 +115,7 @@ class OrganizationalUnitViewSet(viewsets.ModelViewSet):
 
         prev_head = unit.head_employee_id
         updated = serializer.save()
+        sync_unit_leader_role(updated, previous_head_id=prev_head, actor=self.request.user)
         record_audit(
             actor=self.request.user,
             action="ORG_UNIT_UPDATED",

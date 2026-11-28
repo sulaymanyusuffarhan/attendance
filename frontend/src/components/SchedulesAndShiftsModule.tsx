@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Calendar, Clock, Copy, Send, AlertTriangle, CheckCircle } from "lucide-react";
+import { Calendar, Clock, Copy, Send, AlertTriangle, CheckCircle, History } from "lucide-react";
 import { ApiError, apiFetch, statusChipClass, unwrapList } from "@/lib/api";
 import { UserProfile } from "@/lib/types";
 
@@ -18,15 +18,33 @@ function getWeekDates(mondayIso: string): string[] {
   });
 }
 
+function enumerateDateRange(startIso: string, endIso: string): string[] {
+  const s = new Date(`${startIso}T00:00:00`);
+  const e = new Date(`${endIso}T00:00:00`);
+  if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime()) || e < s) return [startIso];
+  const out: string[] = [];
+  const cur = new Date(s);
+  while (cur <= e && out.length < 31) {
+    out.push(cur.toISOString().slice(0, 10));
+    cur.setDate(cur.getDate() + 1);
+  }
+  return out;
+}
+
 export function SchedulesAndShiftsModule({ user }: Props) {
   const canEditTemplates = user.permissions.includes("schedules.manage_templates");
   const canManageShifts = user.permissions.includes("schedules.manage_weekly_shifts");
+  const canAssignBaseSchedule =
+    canEditTemplates ||
+    canManageShifts ||
+    user.permissions.includes("hr.manage_employees");
 
   const [templates, setTemplates] = useState<any[]>([]);
   const [units, setUnits] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
   const [plans, setPlans] = useState<any[]>([]);
   const [assignments, setAssignments] = useState<any[]>([]);
+  const [scheduleHistory, setScheduleHistory] = useState<any[]>([]);
   const [holidays, setHolidays] = useState<any[]>([]);
 
   const [weekStart, setWeekStart] = useState("2026-11-02");
@@ -34,14 +52,22 @@ export function SchedulesAndShiftsModule({ user }: Props) {
   const [copySourceWeek, setCopySourceWeek] = useState("2026-11-02");
   const [copyTargetWeek, setCopyTargetWeek] = useState("2026-11-16");
 
-  // Single / Bulk Shift Assignment Form
+  // Single / Multi-Day Shift or Rest-Day Assignment Form
   const [assignEmpId, setAssignEmpId] = useState("");
   const [assignDate, setAssignDate] = useState("2026-11-04");
+  const [assignEndDate, setAssignEndDate] = useState("2026-11-04");
   const [assignType, setAssignType] = useState("SHIFT");
   const [assignScheduleId, setAssignScheduleId] = useState("");
   const [assignNotes, setAssignNotes] = useState("");
   const [pendingConflictPayload, setPendingConflictPayload] = useState<any | null>(null);
   const [selectedRevisionLog, setSelectedRevisionLog] = useState<any[] | null>(null);
+
+  // Effective-Dated Historical Base Schedule Change Form
+  const [histEmpId, setHistEmpId] = useState("");
+  const [histSchedId, setHistSchedId] = useState("");
+  const [histEffectiveFrom, setHistEffectiveFrom] = useState("2026-11-11");
+  const [histReason, setHistReason] = useState("Operational rotation / effective-dated schedule change");
+  const [historyFilterEmp, setHistoryFilterEmp] = useState("");
 
   const [editingTemplate, setEditingTemplate] = useState<any | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -62,22 +88,30 @@ export function SchedulesAndShiftsModule({ user }: Props) {
       const empParams = new URLSearchParams({ page_size: "200" });
       if (selectedUnit) empParams.set("unit_subtree", selectedUnit);
 
-      const [tplRes, unitRes, empRes, planRes, assignRes, holRes] = await Promise.all([
+      const histParams = new URLSearchParams({ page_size: "200" });
+      if (historyFilterEmp) histParams.set("employee", historyFilterEmp);
+
+      const [tplRes, unitRes, empRes, planRes, assignRes, histRes, holRes] = await Promise.all([
         apiFetch("/api/schedules/templates/"),
         apiFetch("/api/organization/units/?page_size=250"),
         apiFetch(`/api/organization/employees/?${empParams.toString()}`),
         apiFetch("/api/schedules/weekly-plans/"),
         apiFetch(`/api/schedules/weekly-assignments/?${assignParams.toString()}`),
+        apiFetch(`/api/schedules/employee-assignments/?${histParams.toString()}`),
         apiFetch("/api/schedules/holidays/"),
       ]);
       const tpls = unwrapList(tplRes);
+      const emps = unwrapList(empRes);
       setTemplates(tpls);
       setUnits(unwrapList(unitRes));
-      setEmployees(unwrapList(empRes));
+      setEmployees(emps);
       setPlans(unwrapList(planRes));
       setAssignments(unwrapList(assignRes));
+      setScheduleHistory(unwrapList(histRes));
       setHolidays(unwrapList(holRes));
       if (!assignScheduleId && tpls[0]) setAssignScheduleId(String(tpls[0].id));
+      if (!histSchedId && tpls[0]) setHistSchedId(String(tpls[0].id));
+      if (!histEmpId && emps[0]) setHistEmpId(String(emps[0].id));
     } catch (err: any) {
       setError(err?.message || "Failed to load schedule & shift data.");
     }
@@ -86,25 +120,42 @@ export function SchedulesAndShiftsModule({ user }: Props) {
   useEffect(() => {
     loadSchedulesData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [weekStart, selectedUnit]);
+  }, [weekStart, selectedUnit, historyFilterEmp]);
 
   async function submitShiftAssignment(confirmConflict = false) {
     setError(null);
     setMessage(null);
+    const dates = enumerateDateRange(assignDate, assignEndDate || assignDate);
     try {
-      await apiFetch("/api/schedules/weekly-assignments/", {
-        method: "POST",
-        body: JSON.stringify({
-          employee: Number(assignEmpId),
-          shift_date: assignDate,
-          assignment_type: assignType,
-          schedule: assignType === "REST_DAY" || assignType === "WEEKLY_OFF" ? null : Number(assignScheduleId),
-          notes: assignNotes,
-          confirm_conflict: confirmConflict,
-        }),
-      });
+      if (dates.length === 1) {
+        await apiFetch("/api/schedules/weekly-assignments/", {
+          method: "POST",
+          body: JSON.stringify({
+            employee: Number(assignEmpId),
+            shift_date: dates[0],
+            assignment_type: assignType,
+            schedule: assignType === "REST_DAY" || assignType === "WEEKLY_OFF" ? null : Number(assignScheduleId),
+            notes: assignNotes,
+            confirm_conflict: confirmConflict,
+          }),
+        });
+      } else {
+        await apiFetch("/api/schedules/weekly-assignments/bulk-assign/", {
+          method: "POST",
+          body: JSON.stringify({
+            employees: [Number(assignEmpId)],
+            dates,
+            assignment_type: assignType,
+            schedule: assignType === "REST_DAY" || assignType === "WEEKLY_OFF" ? null : Number(assignScheduleId),
+            notes: assignNotes,
+            confirm_conflict: confirmConflict,
+          }),
+        });
+      }
       setPendingConflictPayload(null);
-      setMessage("Shift assignment saved with revision audit history.");
+      setMessage(
+        `Saved ${dates.length} day(s) of shift/rest-day assignment with preserved revision history.`
+      );
       await loadSchedulesData();
     } catch (err: any) {
       if (err instanceof ApiError && err.status === 409 && err.data?.requires_confirmation) {
@@ -112,6 +163,29 @@ export function SchedulesAndShiftsModule({ user }: Props) {
       } else {
         setError(err?.message || "Could not save shift assignment.");
       }
+    }
+  }
+
+  async function handleAssignHistoricalSchedule(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    try {
+      await apiFetch("/api/schedules/employee-assignments/", {
+        method: "POST",
+        body: JSON.stringify({
+          employee: Number(histEmpId),
+          schedule: Number(histSchedId),
+          effective_from: histEffectiveFrom,
+          reason: histReason,
+        }),
+      });
+      setMessage(
+        `Effective-dated schedule change recorded from ${histEffectiveFrom}. Earlier historical schedules remain intact.`
+      );
+      await loadSchedulesData();
+    } catch (err: any) {
+      setError(err?.message || "Failed to record effective-dated schedule change.");
     }
   }
 
@@ -186,7 +260,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
   return (
     <div>
       <div className="notice-banner">
-        <strong>TBC Schedule &amp; Broadcast Shift Management:</strong> Supports Normal Office Hours (Schedule D) alongside Morning (06:00–14:00), Afternoon/Evening (14:00–23:00), and Overnight (22:00–06:00 crossing midnight) shifts. Mid-week revisions retain prior days&apos; assignments and full change history.
+        <strong>TBC Schedule &amp; Broadcast Shift Management:</strong> Supports Normal Monday–Friday Office Hours (Schedule D, weekends automatically evaluated as Rest Days), Morning (06:00–14:00), Afternoon/Evening (14:00–23:00), Overnight Shifts (22:00–06:00 crossing midnight with next-morning pairing), explicit Rest Days, and effective-dated Historical Schedule Changes without overwriting earlier dates.
       </div>
 
       {error && <div className="alert-error">{error}</div>}
@@ -197,7 +271,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
         <div className="md-card-header">
           <div>
             <h3 className="md-card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Clock size={18} color="#0b3d91" /> Institutional Schedule Templates (Configurable)
+              <Clock size={18} color="#0b3d91" /> Institutional Schedule Templates (Normal Mon–Fri &amp; Broadcast Shifts)
             </h3>
             <p className="md-card-subtitle">Authorized HR Administrators can configure arrival windows, grace periods, and departure times</p>
           </div>
@@ -208,6 +282,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
               <tr>
                 <th>Code</th>
                 <th>Schedule Name</th>
+                <th>Working Days</th>
                 <th>Earliest Arrival</th>
                 <th>Start Time</th>
                 <th>End Time</th>
@@ -221,6 +296,11 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                 <tr key={t.id}>
                   <td><code>{t.code}</code></td>
                   <td><strong>{t.name}</strong></td>
+                  <td>
+                    {(t.working_days || []).length === 5
+                      ? "Mon – Fri (Sat/Sun Rest)"
+                      : "Rostered / All Days"}
+                  </td>
                   <td>{t.earliest_arrival ? t.earliest_arrival.slice(0, 5) : "--"}</td>
                   <td>{t.start_time.slice(0, 5)}</td>
                   <td>{t.end_time.slice(0, 5)}</td>
@@ -251,9 +331,9 @@ export function SchedulesAndShiftsModule({ user }: Props) {
         <div className="md-card-header">
           <div>
             <h3 className="md-card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Calendar size={18} color="#0b3d91" /> Weekly Shift Calendar (Employee-by-Employee Grid)
+              <Calendar size={18} color="#0b3d91" /> Weekly Shift Calendar, Overnight Shifts &amp; Rest Days
             </h3>
-            <p className="md-card-subtitle">Click any shift badge in the calendar to view who made each change</p>
+            <p className="md-card-subtitle">Click any shift or rest-day badge in the calendar to inspect its full revision history</p>
           </div>
         </div>
 
@@ -263,7 +343,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
             <input type="date" value={weekStart} onChange={(e) => setWeekStart(e.target.value)} />
           </div>
           <div className="field">
-            <label>Filter Directorate / Section / Team</label>
+            <label>Filter Directorate / Section / Operational Team</label>
             <select value={selectedUnit} onChange={(e) => setSelectedUnit(e.target.value)}>
               <option value="">All Authorized Units</option>
               {units.map((u) => (
@@ -287,7 +367,9 @@ export function SchedulesAndShiftsModule({ user }: Props) {
 
         {canManageShifts && (
           <div style={{ background: "#f8fafc", padding: 14, borderRadius: 12, marginBottom: 16, border: "1px solid #e2e8f0" }}>
-            <div style={{ fontWeight: 650, fontSize: 13, marginBottom: 10 }}>Assign / Revise Employee Shift or Rest Day</div>
+            <div style={{ fontWeight: 650, fontSize: 13, marginBottom: 10 }}>
+              Assign / Revise Weekly Shift, Overnight Shift, or Rest Day (Single Day or Date Range)
+            </div>
             <div className="form-grid">
               <div className="field">
                 <label>Employee</label>
@@ -299,13 +381,24 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                 </select>
               </div>
               <div className="field">
-                <label>Shift Date</label>
-                <input type="date" value={assignDate} onChange={(e) => setAssignDate(e.target.value)} />
+                <label>From Date</label>
+                <input
+                  type="date"
+                  value={assignDate}
+                  onChange={(e) => {
+                    setAssignDate(e.target.value);
+                    if (assignEndDate < e.target.value) setAssignEndDate(e.target.value);
+                  }}
+                />
+              </div>
+              <div className="field">
+                <label>To Date (Same day or range)</label>
+                <input type="date" value={assignEndDate} onChange={(e) => setAssignEndDate(e.target.value)} />
               </div>
               <div className="field">
                 <label>Assignment Type</label>
                 <select value={assignType} onChange={(e) => setAssignType(e.target.value)}>
-                  <option value="SHIFT">Scheduled Shift</option>
+                  <option value="SHIFT">Scheduled Shift (Morning / Afternoon / Overnight / Office)</option>
                   <option value="TEMP_CHANGE">Temporary Shift Change</option>
                   <option value="REST_DAY">Rest Day</option>
                   <option value="WEEKLY_OFF">Weekly Off Day</option>
@@ -333,7 +426,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                 disabled={!assignEmpId}
                 onClick={() => submitShiftAssignment(false)}
               >
-                Save Shift Assignment
+                Save Shift / Rest Day Assignment
               </button>
             </div>
           </div>
@@ -354,10 +447,13 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                 <tr key={emp.id}>
                   <td>
                     <strong>{emp.full_name}</strong>
-                    <div style={{ fontSize: 11, color: "#64748b" }}>Default: {emp.default_schedule_code || "--"}</div>
+                    <div style={{ fontSize: 11, color: "#64748b" }}>Base: {emp.default_schedule_code || "--"}</div>
                   </td>
                   {weekDates.map((d) => {
                     const cell = cellMap.get(`${emp.id}_${d}`);
+                    const dow = new Date(`${d}T00:00:00`).getDay();
+                    const isWeekendBaseRest =
+                      !cell && emp.default_schedule_code === "SCHED_D" && (dow === 0 || dow === 6);
                     return (
                       <td key={d}>
                         {cell ? (
@@ -367,10 +463,20 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                             style={{ border: "none", background: "none", padding: 0, cursor: "pointer" }}
                             title={`Rev #${cell.revision_number} by ${cell.updated_by_username || "system"}`}
                           >
-                            <span className={statusChipClass(cell.assignment_type === "REST_DAY" ? "REST_DAY" : "PRESENT")}>
+                            <span
+                              className={statusChipClass(
+                                cell.assignment_type === "REST_DAY" || cell.assignment_type === "WEEKLY_OFF"
+                                  ? "REST_DAY"
+                                  : "PRESENT"
+                              )}
+                            >
                               {cell.schedule_code || cell.assignment_type}
                             </span>
                           </button>
+                        ) : isWeekendBaseRest ? (
+                          <span className="chip chip-neutral" title="Mon–Fri Normal Schedule Weekend Rest Day">
+                            REST
+                          </span>
                         ) : (
                           <span style={{ fontSize: 11.5, color: "#94a3b8" }}>
                             {emp.default_schedule_code || "--"}
@@ -379,6 +485,118 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                       </td>
                     );
                   })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Effective-Dated Base Schedule Assignment & Historical Schedule Changes */}
+      <div className="md-card" style={{ marginBottom: 20 }}>
+        <div className="md-card-header">
+          <div>
+            <h3 className="md-card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <History size={18} color="#0b3d91" /> Effective-Dated Employee Schedule Changes &amp; Historical Ledger
+            </h3>
+            <p className="md-card-subtitle">
+              Changing an employee&apos;s base schedule closes their prior schedule on <code>effective_from - 1 day</code> so previous attendance days are never overwritten or deleted
+            </p>
+          </div>
+          <select
+            value={historyFilterEmp}
+            onChange={(e) => setHistoryFilterEmp(e.target.value)}
+            style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 12.5 }}
+          >
+            <option value="">All Employees in Scope</option>
+            {employees.map((e) => (
+              <option key={e.id} value={e.id}>{e.full_name} ({e.personnel_no})</option>
+            ))}
+          </select>
+        </div>
+
+        {canAssignBaseSchedule && (
+          <form
+            onSubmit={handleAssignHistoricalSchedule}
+            style={{ background: "#f8fafc", padding: 14, borderRadius: 12, marginBottom: 16, border: "1px solid #e2e8f0" }}
+          >
+            <div style={{ fontWeight: 650, fontSize: 13, marginBottom: 10 }}>
+              Record Effective-Dated Schedule Change (Preserves Previous Schedule History)
+            </div>
+            <div className="form-grid" style={{ marginBottom: 10 }}>
+              <div className="field">
+                <label>Employee</label>
+                <select value={histEmpId} onChange={(e) => setHistEmpId(e.target.value)} required>
+                  {employees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>{emp.full_name} ({emp.personnel_no})</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>New Base Schedule</label>
+                <select value={histSchedId} onChange={(e) => setHistSchedId(e.target.value)} required>
+                  {templates.map((t) => (
+                    <option key={t.id} value={t.id}>{t.name} ({t.code})</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Effective From Date</label>
+                <input
+                  type="date"
+                  value={histEffectiveFrom}
+                  onChange={(e) => setHistEffectiveFrom(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Change Reason</label>
+                <input
+                  value={histReason}
+                  onChange={(e) => setHistReason(e.target.value)}
+                  placeholder="Reason for schedule change..."
+                  required
+                />
+              </div>
+            </div>
+            <button type="submit" className="btn btn-primary btn-sm">
+              Apply Effective-Dated Schedule Change
+            </button>
+          </form>
+        )}
+
+        <div className="table-wrap" style={{ maxHeight: 320, overflowY: "auto" }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Employee</th>
+                <th>Schedule</th>
+                <th>Effective From</th>
+                <th>Effective To</th>
+                <th>Status</th>
+                <th>Reason</th>
+                <th>Assigned By</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scheduleHistory.map((sh) => (
+                <tr key={sh.id}>
+                  <td>
+                    <strong>{sh.employee_name}</strong>
+                    <div style={{ fontSize: 11, color: "#64748b" }}><code>{sh.personnel_no}</code></div>
+                  </td>
+                  <td><strong>{sh.schedule_name}</strong> (<code>{sh.schedule_code}</code>)</td>
+                  <td>{sh.effective_from}</td>
+                  <td>{sh.effective_to || "Active / Ongoing"}</td>
+                  <td>
+                    {sh.effective_to ? (
+                      <span className="chip chip-neutral">Historical (Preserved)</span>
+                    ) : (
+                      <span className="chip chip-success">Active</span>
+                    )}
+                  </td>
+                  <td>{sh.reason || "--"}</td>
+                  <td>{sh.assigned_by_username || "system"}</td>
                 </tr>
               ))}
             </tbody>

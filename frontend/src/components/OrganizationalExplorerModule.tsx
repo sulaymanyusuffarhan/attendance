@@ -276,16 +276,39 @@ export function OrganizationalExplorerModule({ user, onOpenUnitAnalytics }: Prop
                       >
                         <div style={{ fontSize: 10.5, fontWeight: 700, color: "#475569" }}>{dir.unit_type}</div>
                         <div style={{ fontWeight: 700, fontSize: 13.5, margin: "3px 0 8px" }}>{dir.name}</div>
-                        {dir.children.map((sec) => (
-                          <div key={sec.id} style={{ padding: "5px 8px", background: "#f8fafc", borderRadius: 6, marginBottom: 5, fontSize: 12 }}>
-                            <strong>{sec.name}</strong>
-                            {sec.children.map((tm) => (
-                              <div key={tm.id} style={{ marginLeft: 10, marginTop: 3, fontSize: 11.5, color: "#b45309" }}>
-                                ↳ {tm.name} (Team)
+                        {dir.children.map((sec) => {
+                          const renderSubtree = (sub: OrgTreeNode, level = 0): React.ReactNode => (
+                            <div
+                              key={sub.id}
+                              style={{
+                                marginLeft: 10 + level * 10,
+                                marginTop: 4,
+                                padding: "4px 8px",
+                                background: sub.is_official_organogram ? "#eff6ff" : "#fffbeb",
+                                borderLeft: `2px solid ${sub.is_official_organogram ? "#2563eb" : "#d97706"}`,
+                                borderRadius: 5,
+                                fontSize: 11.5,
+                              }}
+                            >
+                              <div style={{ fontWeight: 600, color: sub.is_official_organogram ? "#1e3a8a" : "#92400e" }}>
+                                ↳ {sub.name} ({sub.unit_type})
                               </div>
-                            ))}
-                          </div>
-                        ))}
+                              <div style={{ fontSize: 10.5, color: "#475569" }}>
+                                {sub.head_employee_name ? `Team Lead / Head: ${sub.head_employee_name}` : "Team Lead: Unassigned"} • {sub.aggregated_employee_count} staff
+                              </div>
+                              {sub.children.map((ch) => renderSubtree(ch, level + 1))}
+                            </div>
+                          );
+                          return (
+                            <div key={sec.id} style={{ padding: "6px 8px", background: "#f8fafc", borderRadius: 6, marginBottom: 6, fontSize: 12 }}>
+                              <div><strong>{sec.name}</strong></div>
+                              {sec.head_employee_name && (
+                                <div style={{ fontSize: 11, color: "#475569" }}>Manager: {sec.head_employee_name}</div>
+                              )}
+                              {sec.children.map((tm) => renderSubtree(tm, 0))}
+                            </div>
+                          );
+                        })}
                       </div>
                     ))}
                   </div>
@@ -346,11 +369,13 @@ export function OrganizationalExplorerModule({ user, onOpenUnitAnalytics }: Prop
                   </div>
                 </div>
 
-                {canManageSubdivisions && (
-                  <div style={{ background: "#f8fafc", padding: 12, borderRadius: 10, marginBottom: 16 }}>
-                    <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
-                      Assigned Director / Section Manager / Team Lead
-                    </label>
+                <div style={{ background: "#f8fafc", padding: 12, borderRadius: 10, marginBottom: 16 }}>
+                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
+                    {selectedNode.unit_type === "TEAM" || selectedNode.unit_type === "SUBSECTION"
+                      ? "Assigned Team Lead (Automatically Scopes TEAM_LEAD Role)"
+                      : "Assigned Director / Unit Head / Section Manager"}
+                  </label>
+                  {canManageSubdivisions ? (
                     <select
                       value={selectedNode.head_employee || ""}
                       onChange={(e) => handleAssignLeader(selectedNode.id, e.target.value)}
@@ -363,8 +388,12 @@ export function OrganizationalExplorerModule({ user, onOpenUnitAnalytics }: Prop
                         </option>
                       ))}
                     </select>
-                  </div>
-                )}
+                  ) : (
+                    <div style={{ fontSize: 13.5, fontWeight: 600, color: "#0b3d91" }}>
+                      {selectedNode.head_employee_name || "Unassigned"}
+                    </div>
+                  )}
+                </div>
 
                 <h4 style={{ margin: "0 0 10px", fontSize: 14 }}>
                   Aggregated Unit Attendance Summary (Nov 2026 — Distinct Descendants)

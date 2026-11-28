@@ -110,6 +110,22 @@ class ScheduleAssignmentViewSet(viewsets.ModelViewSet):
             actor=request.user,
             reason=reason,
         )
+        # Re-evaluate attendance ONLY from effective_from onward, preserving all earlier historical days
+        from apps.operations.engine import recalculate_attendance_for_period
+        from apps.operations.models import AttendanceDailySummary
+
+        max_existing = (
+            AttendanceDailySummary.objects.filter(employee=emp, attendance_date__gte=eff_date)
+            .order_by("-attendance_date")
+            .values_list("attendance_date", flat=True)
+            .first()
+        )
+        if max_existing and max_existing >= eff_date:
+            recalculate_attendance_for_period(
+                start_date=eff_date,
+                end_date=max_existing,
+                employees=[emp],
+            )
         record_audit(
             actor=request.user,
             action="EMPLOYEE_SCHEDULE_ASSIGNED",
@@ -120,6 +136,11 @@ class ScheduleAssignmentViewSet(viewsets.ModelViewSet):
             after_state={"employee": emp.personnel_no, "schedule": sched.code, "effective_from": str(eff_date)},
         )
         return Response(ScheduleAssignmentSerializer(rec).data, status=status.HTTP_201_CREATED)
+
+    def destroy(self, request, *args, **kwargs):
+        raise PermissionDenied(
+            "Historical schedule assignments cannot be deleted. Record a new effective-dated schedule assignment instead."
+        )
 
 
 class WeeklyShiftPlanViewSet(viewsets.ModelViewSet):
@@ -382,6 +403,19 @@ class WeeklyShiftAssignmentViewSet(viewsets.ModelViewSet):
             notes=request.data.get("notes") or "",
             actor=request.user,
         )
+        from apps.operations.engine import recalculate_attendance_for_period
+        from apps.operations.models import AttendanceDailySummary
+
+        if AttendanceDailySummary.objects.filter(
+            employee=emp,
+            attendance_date__gte=shift_date - timedelta(days=1),
+            attendance_date__lte=shift_date + timedelta(days=1),
+        ).exists():
+            recalculate_attendance_for_period(
+                start_date=shift_date - timedelta(days=1),
+                end_date=shift_date + timedelta(days=1),
+                employees=[emp],
+            )
         record_audit(
             actor=request.user,
             action="WEEKLY_SHIFT_ASSIGNED",
@@ -459,6 +493,22 @@ class WeeklyShiftAssignmentViewSet(viewsets.ModelViewSet):
                     actor=request.user,
                 )
                 saved.append(rec)
+
+        if target_dates and employees:
+            from apps.operations.engine import recalculate_attendance_for_period
+            from apps.operations.models import AttendanceDailySummary
+
+            min_d, max_d = min(target_dates) - timedelta(days=1), max(target_dates) + timedelta(days=1)
+            if AttendanceDailySummary.objects.filter(
+                employee__in=employees,
+                attendance_date__gte=min_d,
+                attendance_date__lte=max_d,
+            ).exists():
+                recalculate_attendance_for_period(
+                    start_date=min_d,
+                    end_date=max_d,
+                    employees=employees,
+                )
 
         record_audit(
             actor=request.user,
