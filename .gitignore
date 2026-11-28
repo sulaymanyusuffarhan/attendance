@@ -1,0 +1,46 @@
+# Python / Django
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Databases & runtime media (never commit runtime data or production records)
+*.sqlite3
+*.sqlite3-journal
+backend/db.sqlite3
+backend/media/uploads/
+backend/media/attachments/
+backend/media/backups/
+!backend/samples/*.pdf
+
+# Environment & secrets (NEVER commit secrets)
+.env
+.env.local
+.env.production
+.env.*.local
+*.pem
+*.key
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/coverage/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+Unselected files/
