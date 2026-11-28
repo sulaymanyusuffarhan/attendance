@@ -345,3 +345,136 @@ def test_docker_redis_kombu_compatibility_upload_fallback_and_tbc_logo_reports(m
     assert len(pdf_out) > 5000
     assert len(xlsx_out) > 5000
 
+
+@pytest.mark.django_db
+def test_borderless_split_header_ocr_and_failed_reupload_reprocess(monkeypatch):
+    """
+    Verifies:
+      1. Borderless / horizontal-rule-only ZKTeco PDF with 2-row split headers, DD/MM/YYYY dates, and HH:MM:SS seconds
+      2. Raw Punch Transaction ZKTeco PDF ('Punch Time' with embedded datetime '2026-11-04 07:52:10') collapsed to FILO
+      3. Scanned raster-only ZKTeco PDF extracted via Tesseract OCR single-space line fallback
+      4. Re-uploading a previously FAILED/QUEUED report auto-reprocesses (200) instead of 409 Conflict
+      5. HR Admin can reprocess a report (200) without 403 Forbidden
+    """
+    import shutil
+    import types
+    import sys
+    import fitz
+    from django.contrib.auth import get_user_model
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.core.management import call_command
+    from rest_framework.test import APIClient
+    from apps.biometrics.models import UploadedReport
+    from apps.biometrics.parser import parse_zkteco_pdf_bytes
+
+    # 1. Build a borderless ZKTeco PDF (horizontal header line only, 2-row split header, DD/MM/YYYY, HH:MM:SS)
+    doc = fitz.open()
+    page = doc.new_page(width=792, height=612)
+    page.insert_text((40, 40), "ZKTime Web 2.0.4.14958 - First In & Last Out", fontsize=13)
+    page.insert_text((40, 60), "Report Period: 03/11/2026 - 04/11/2026", fontsize=10)
+    cols_x = [40, 180, 270, 380, 480, 580]
+    top_hdr = ["Department", "Personnel", "First", "Att.", "First", "Last"]
+    bot_hdr = ["Name", "No.", "Name", "Date", "In", "Out"]
+    for x, t1, t2 in zip(cols_x, top_hdr, bot_hdr):
+        page.insert_text((x, 90), t1, fontsize=10)
+        page.insert_text((x, 103), t2, fontsize=10)
+    page.draw_line((35, 108), (700, 108))
+
+    sample_rows = [
+        ("ICT", "100001", "Baraka", "03/11/2026", "07:48:23", "17:04:51"),
+        ("PUBLIC RADIO", "100007", "15", "03/11/2026", "08:02:11", "08:02:11"),
+        ("ICT", "100001", "Baraka", "04/11/2026", "07:55:00", "--"),
+    ]
+    y = 126
+    for r in sample_rows:
+        for x, val in zip(cols_x, r):
+            page.insert_text((x, y), val, fontsize=10)
+        y += 18
+    borderless_bytes = doc.tobytes()
+    doc.close()
+
+    parsed_borderless = parse_zkteco_pdf_bytes(borderless_bytes)
+    assert len(parsed_borderless.rows) == 3
+    assert parsed_borderless.rows[0]["personnel_no"] == "100001"
+    assert str(parsed_borderless.rows[0]["first_check_in"]) == "07:48:23"
+    assert str(parsed_borderless.rows[0]["last_check_out"]) == "17:04:51"
+
+    # 2. Build a Raw Punch Transaction ZKTeco PDF with embedded 'YYYY-MM-DD HH:MM:SS' in 'Punch Time' (no Date column)
+    tx_doc = fitz.open()
+    tx_page = tx_doc.new_page(width=792, height=612)
+    tx_cols = [40, 180, 290, 420]
+    for x, h in zip(tx_cols, ["Department", "Personnel ID", "First Name", "Punch Time"]):
+        tx_page.insert_text((x, 80), h, fontsize=10)
+    for idx_r, r in enumerate(
+        [
+            ("ICT", "100001", "Baraka", "2026-11-05 07:44:12"),
+            ("ICT", "100001", "Baraka", "2026-11-05 17:19:03"),
+        ]
+    ):
+        for x, val in zip(tx_cols, r):
+            tx_page.insert_text((x, 105 + idx_r * 18), val, fontsize=10)
+    tx_bytes = tx_doc.tobytes()
+    tx_doc.close()
+
+    parsed_tx = parse_zkteco_pdf_bytes(tx_bytes)
+    assert len(parsed_tx.rows) == 1
+    assert str(parsed_tx.rows[0]["first_check_in"]) == "07:44:12"
+    assert str(parsed_tx.rows[0]["last_check_out"]) == "17:19:03"
+
+    # 3. Rasterize into a pure scanned image PDF (zero text layer -> Tesseract OCR single-space output!)
+    src_doc = fitz.open(stream=borderless_bytes, filetype="pdf")
+    pix = src_doc[0].get_pixmap(dpi=150)
+    img_pdf = fitz.open()
+    img_page = img_pdf.new_page(width=792, height=612)
+    img_page.insert_image(img_page.rect, stream=pix.tobytes("png"))
+    scanned_bytes = img_pdf.tobytes()
+    img_pdf.close()
+    src_doc.close()
+
+    if shutil.which("tesseract") is None:
+        fake_tess = types.ModuleType("pytesseract")
+        fake_tess.Output = types.SimpleNamespace(DICT="dict")
+        fake_tess.image_to_string = lambda _img: (
+            "ZKTime Web 2.0.4.14958\n"
+            "Report Period: 03/11/2026 - 04/11/2026\n"
+            "ICT 100001 Baraka 03/11/2026 07:48:23 17:04:51\n"
+            "PUBLIC RADIO 100007 15 03/11/2026 08:02:11 08:02:11\n"
+        )
+        fake_tess.image_to_data = lambda _img, output_type=None: {"text": [], "conf": []}
+        monkeypatch.setitem(sys.modules, "pytesseract", fake_tess)
+
+    parsed_scanned = parse_zkteco_pdf_bytes(scanned_bytes)
+    assert parsed_scanned.extraction_method == "TESSERACT_OCR_FALLBACK"
+    assert len(parsed_scanned.rows) == 2
+
+    # 4. Verify FAILED/QUEUED re-upload auto-reprocesses (200 OK instead of 409) & HR Admin can reprocess (200 OK)
+    call_command("seed_dev_data")
+    UserModel = get_user_model()
+    it_admin = UserModel.objects.get(username="baraka.kileo")
+    hr_admin = UserModel.objects.get(username="neema.mwakasege")
+
+    it_client = APIClient()
+    it_client.force_authenticate(user=it_admin)
+    r1 = it_client.post(
+        "/api/biometrics/reports/upload/",
+        {"file": SimpleUploadedFile("borderless_zk.pdf", borderless_bytes, content_type="application/pdf")},
+        format="multipart",
+    )
+    assert r1.status_code == 201
+    rep_id = r1.data["id"]
+
+    UploadedReport.objects.filter(pk=rep_id).update(status="FAILED")
+    r2 = it_client.post(
+        "/api/biometrics/reports/upload/",
+        {"file": SimpleUploadedFile("borderless_zk.pdf", borderless_bytes, content_type="application/pdf")},
+        format="multipart",
+    )
+    assert r2.status_code == 200
+    assert r2.data["status"] in {"PROCESSED", "REQUIRES_VERIFICATION"}
+
+    hr_client = APIClient()
+    hr_client.force_authenticate(user=hr_admin)
+    r_reproc = hr_client.post(f"/api/biometrics/reports/{rep_id}/reprocess/")
+    assert r_reproc.status_code == 200
+
+
