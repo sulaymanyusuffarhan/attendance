@@ -1,0 +1,208 @@
+"""
+ZKTeco PDF Report Upload, Inspection, Reprocessing, and Approval API views.
+"""
+from django.core.files.base import ContentFile
+from django.utils import timezone
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.response import Response
+
+from apps.core.permissions import (
+    ActiveChangedPasswordPermission,
+    assert_has_permission,
+    filter_employees_by_scope,
+    make_permission_class,
+)
+from apps.core.services import record_audit
+from apps.organization.models import Employee
+
+from .models import (
+    ExtractedAttendanceRecord,
+    RawPunchTransaction,
+    ReportProcessingJob,
+    UploadedReport,
+)
+from .parser import MaliciousOrInvalidPDFError, validate_pdf_bytes
+from .serializers import (
+    ExtractedAttendanceRecordSerializer,
+    RawPunchTransactionSerializer,
+    ReportProcessingJobSerializer,
+    UploadedReportSerializer,
+)
+from .tasks import process_uploaded_report_task
+
+
+class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = UploadedReport.objects.select_related("uploaded_by", "approved_by").prefetch_related("processing_jobs")
+    serializer_class = UploadedReportSerializer
+    permission_classes = [
+        make_permission_class(
+            "biometrics.upload_report",
+            "biometrics.manage_imports",
+            "hr.review_attendance",
+            "system.configure",
+        )
+    ]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    filterset_fields = ["status", "report_type"]
+
+    @action(detail=False, methods=["post"], url_path="upload")
+    def upload_pdf(self, request):
+        assert_has_permission(request.user, ["biometrics.upload_report"])
+        upload = request.FILES.get("file")
+        if not upload:
+            return Response({"detail": "PDF file is required under field 'file'."}, status=400)
+        if not upload.name.lower().endswith(".pdf"):
+            return Response({"detail": "Only ZKTeco .pdf reports are accepted."}, status=400)
+
+        raw_bytes = upload.read()
+        try:
+            sha256_hash = validate_pdf_bytes(raw_bytes)
+        except MaliciousOrInvalidPDFError as exc:
+            record_audit(
+                actor=request.user,
+                action="REPORT_UPLOAD_REJECTED_SECURITY",
+                module="BIOMETRICS",
+                request=request,
+                remarks=str(exc),
+                after_state={"filename": upload.name},
+            )
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        existing = UploadedReport.objects.filter(sha256_hash=sha256_hash).first()
+        if existing:
+            return Response(
+                {
+                    "detail": (
+                        f"Duplicate report prevented: an identical PDF ('{existing.original_filename}', "
+                        f"uploaded {existing.created_at.strftime('%Y-%m-%d %H:%M')}) already exists. "
+                        "Use the Reprocess action if you need to re-run reconciliation."
+                    ),
+                    "existing_report_id": existing.id,
+                    "sha256_hash": sha256_hash,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        safe_name = upload.name.replace("..", "").replace("/", "_").replace("\\", "_")
+        report = UploadedReport.objects.create(
+            original_filename=safe_name,
+            file_size_bytes=len(raw_bytes),
+            sha256_hash=sha256_hash,
+            source_system=request.data.get("source_system") or "ZKTime Web 2.0.4.14958",
+            report_type=request.data.get("report_type") or "FIRST_IN_LAST_OUT",
+            status="QUEUED",
+            uploaded_by=request.user,
+        )
+        report.file.save(safe_name, ContentFile(raw_bytes), save=True)
+
+        record_audit(
+            actor=request.user,
+            action="REPORT_UPLOADED",
+            module="BIOMETRICS",
+            target_type="UploadedReport",
+            target_id=report.id,
+            request=request,
+            after_state={"filename": safe_name, "sha256": sha256_hash, "bytes": len(raw_bytes)},
+        )
+
+        # Trigger Celery task (executes eagerly in local/test when CELERY_TASK_ALWAYS_EAGER=True,
+        # or asynchronously on Celery Redis worker in Docker production).
+        process_uploaded_report_task.delay(report.id, request.user.id)
+        report.refresh_from_db()
+        return Response(UploadedReportSerializer(report).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="reprocess")
+    def reprocess(self, request, pk=None):
+        assert_has_permission(request.user, ["biometrics.manage_imports", "biometrics.upload_report"])
+        report: UploadedReport = self.get_object()
+        report.status = "QUEUED"
+        report.save(update_fields=["status", "updated_at"])
+        process_uploaded_report_task.delay(report.id, request.user.id)
+        report.refresh_from_db()
+        record_audit(
+            actor=request.user,
+            action="REPORT_REPROCESSED",
+            module="BIOMETRICS",
+            target_type="UploadedReport",
+            target_id=report.id,
+            request=request,
+        )
+        return Response(UploadedReportSerializer(report).data)
+
+    @action(detail=True, methods=["post"], url_path="approve-for-hr")
+    def approve_for_hr(self, request, pk=None):
+        assert_has_permission(request.user, ["biometrics.manage_imports", "hr.review_attendance"])
+        report: UploadedReport = self.get_object()
+        if report.status == "FAILED":
+            return Response({"detail": "Failed reports cannot be approved for HR analysis."}, status=400)
+        report.status = "APPROVED_FOR_HR"
+        report.approved_by = request.user
+        report.approved_at = timezone.now()
+        report.save(update_fields=["status", "approved_by", "approved_at", "updated_at"])
+        record_audit(
+            actor=request.user,
+            action="REPORT_APPROVED_FOR_HR",
+            module="BIOMETRICS",
+            target_type="UploadedReport",
+            target_id=report.id,
+            request=request,
+        )
+        return Response(UploadedReportSerializer(report).data)
+
+    @action(detail=True, methods=["get"], url_path="jobs")
+    def list_jobs(self, request, pk=None):
+        report: UploadedReport = self.get_object()
+        return Response(ReportProcessingJobSerializer(report.processing_jobs.all(), many=True).data)
+
+    @action(detail=False, methods=["get"], url_path="sample-pdf")
+    def download_sample_pdf(self, request):
+        from datetime import date
+        from django.http import HttpResponse
+        from samples.generate_sample_zkteco_pdf import build_sample_zkteco_pdf_bytes
+
+        start_str = request.query_params.get("start_date", "2026-11-16")
+        end_str = request.query_params.get("end_date", "2026-11-27")
+        try:
+            d1 = date.fromisoformat(start_str)
+            d2 = date.fromisoformat(end_str)
+        except ValueError:
+            d1, d2 = date(2026, 11, 16), date(2026, 11, 27)
+        pdf_bytes = build_sample_zkteco_pdf_bytes(d1, d2)
+        resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+        resp["Content-Disposition"] = f'attachment; filename="zkteco_sample_{d1}_{d2}.pdf"'
+        return resp
+
+
+class ExtractedAttendanceRecordViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = ExtractedAttendanceRecordSerializer
+    permission_classes = [ActiveChangedPasswordPermission]
+    filterset_fields = [
+        "report",
+        "personnel_no",
+        "attendance_date",
+        "matched_employee",
+        "resolved_unit",
+        "resolved_office",
+        "office_ambiguous",
+        "is_duplicate",
+    ]
+    search_fields = ["personnel_no", "source_department", "source_first_name"]
+
+    def get_queryset(self):
+        user_perms = self.request.user.permission_codes()
+        qs = ExtractedAttendanceRecord.objects.select_related(
+            "matched_employee", "resolved_unit", "resolved_office"
+        )
+        if "biometrics.manage_imports" in user_perms or self.request.user.is_superuser:
+            return qs
+        emp_ids = filter_employees_by_scope(Employee.objects.all(), self.request.user).values_list("id", flat=True)
+        return qs.filter(matched_employee_id__in=emp_ids)
+
+
+class RawPunchTransactionViewSet(viewsets.ModelViewSet):
+    queryset = RawPunchTransaction.objects.select_related("employee", "office").all()
+    serializer_class = RawPunchTransactionSerializer
+    permission_classes = [make_permission_class("biometrics.manage_imports", "system.configure")]
+    filterset_fields = ["personnel_no", "employee", "device_id", "office", "transaction_type"]
