@@ -65,21 +65,26 @@ export function EmployeesAndProfileModule({
 
   async function loadDirectory() {
     try {
-      const params = new URLSearchParams({ page_size: "200" });
+      const params = new URLSearchParams({ page_size: "2000" });
       if (search.trim()) params.set("search", search.trim());
       if (officeFilter) params.set("office", officeFilter);
       if (unitFilter) params.set("unit_subtree", unitFilter);
 
-      const [empRes, offRes, unitRes, schedRes] = await Promise.all([
+      const [empRes, offRes, unitRes, schedRes, periodRes] = await Promise.all([
         apiFetch(`/api/organization/employees/?${params.toString()}`),
         apiFetch("/api/core/offices/"),
         apiFetch("/api/organization/units/?page_size=250"),
         apiFetch("/api/schedules/templates/"),
+        apiFetch("/api/biometrics/reports/periods/"),
       ]);
       setEmployees(unwrapList(empRes));
       setOffices(unwrapList(offRes));
       setUnits(unwrapList(unitRes));
       setSchedules(unwrapList(schedRes));
+      if (periodRes?.latest) {
+        setProfileYear(periodRes.latest.year);
+        setProfileMonth(periodRes.latest.month);
+      }
     } catch (err: any) {
       setError(err?.message || "Failed to load employee directory.");
     }
@@ -175,7 +180,9 @@ export function EmployeesAndProfileModule({
         method: "POST",
         body: fd,
       });
-      setMessage(`Imported ${res.imported_count} employee(s) from Excel.`);
+      setMessage(
+        `Imported list processed: ${res.imported_count || 0} new employee profile(s) created, ${res.updated_count || 0} existing profile(s) updated.`
+      );
       await loadDirectory();
     } catch (err: any) {
       setError(err?.message || "Excel import failed.");
@@ -225,8 +232,9 @@ export function EmployeesAndProfileModule({
                 }}
                 style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #cbd5e1" }}
               >
-                <option value={2026}>2026</option>
-                <option value={2025}>2025</option>
+                {Array.from({ length: 11 }, (_, idx) => 2030 - idx).map((yr) => (
+                  <option key={yr} value={yr}>{yr}</option>
+                ))}
               </select>
               <select
                 value={profileMonth}
@@ -314,8 +322,8 @@ export function EmployeesAndProfileModule({
                 <Download size={14} /> Excel Template
               </button>
               <label className="btn btn-tonal btn-sm" style={{ cursor: "pointer" }}>
-                <Upload size={14} /> Import Excel
-                <input type="file" accept=".xlsx" onChange={handleExcelUpload} style={{ display: "none" }} />
+                <Upload size={14} /> Import Excel / CSV
+                <input type="file" accept=".xlsx,.csv" onChange={handleExcelUpload} style={{ display: "none" }} />
               </label>
               <button className="btn btn-primary btn-sm" onClick={() => setShowCreateModal(true)}>
                 <UserPlus size={14} /> Register Employee

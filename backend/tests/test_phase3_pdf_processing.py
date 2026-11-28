@@ -59,10 +59,12 @@ def test_zkteco_pdf_upload_reconciliation_duplicate_guard_and_malicious_rejectio
     assert res.status_code == 201
     data = res.json()
     assert data["status"] == "REQUIRES_VERIFICATION"
-    assert "000000999" in data["summary"]["unmapped_personnel"]
+    assert "000000999" in data["summary"]["auto_created_personnel"]
+    assert data["summary"]["unmapped_personnel"] == []
     assert "EXTERNAL ARCHIVES" in data["summary"]["unmapped_departments"]
+    assert AttendanceAnomaly.objects.filter(anomaly_type="UNMAPPED_EMPLOYEE").count() == 0
 
-    # Verify unknown department was NOT assigned to any unrelated organizational unit
+    # Verify unknown department was NOT guessed onto an official organogram unit; alias awaits HR mapping
     unknown_alias = DepartmentAlias.objects.get(source_label="EXTERNAL ARCHIVES")
     assert unknown_alias.organizational_unit is None
     assert unknown_alias.status == "UNMAPPED"

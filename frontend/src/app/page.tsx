@@ -280,7 +280,12 @@ export default function TBCAIHrmsWorkspace() {
             />
           )}
 
-          {activeSection === "uploads" && <BiometricsUploadModule user={user} />}
+          {activeSection === "uploads" && (
+            <BiometricsUploadModule
+              user={user}
+              onNavigateSection={(sec) => setActiveSection(sec)}
+            />
+          )}
 
           {activeSection === "organization" && (
             <OrganizationalExplorerModule

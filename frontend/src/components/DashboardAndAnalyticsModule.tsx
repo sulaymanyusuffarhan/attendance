@@ -34,8 +34,10 @@ export function DashboardAndAnalyticsModule({
     user.permissions.includes("analytics.view_institutional") ||
     user.permissions.includes("analytics.view_scoped");
 
-  const [year, setYear] = useState(2026);
-  const [month, setMonth] = useState(11);
+  const [year, setYear] = useState<number>(2026);
+  const [month, setMonth] = useState<number>(11);
+  const [periodBootstrapped, setPeriodBootstrapped] = useState<boolean>(false);
+  const [availablePeriods, setAvailablePeriods] = useState<any[]>([]);
   const [officeId, setOfficeId] = useState<string>("");
   const [unitId, setUnitId] = useState<string>(initialUnitId ? String(initialUnitId) : "");
   const [scheduleId, setScheduleId] = useState<string>("");
@@ -59,16 +61,25 @@ export function DashboardAndAnalyticsModule({
   useEffect(() => {
     async function loadReferenceData() {
       try {
-        const [offRes, unitRes, schedRes] = await Promise.all([
+        const [offRes, unitRes, schedRes, periodRes] = await Promise.all([
           apiFetch("/api/core/offices/"),
-          apiFetch("/api/organization/units/?page_size=200"),
+          apiFetch("/api/organization/units/?page_size=250"),
           apiFetch("/api/schedules/templates/"),
+          apiFetch("/api/biometrics/reports/periods/"),
         ]);
         setOffices(unwrapList(offRes));
         setUnits(unwrapList(unitRes));
         setSchedules(unwrapList(schedRes));
+        const pList = periodRes?.periods || [];
+        setAvailablePeriods(pList);
+        if (periodRes?.latest) {
+          setYear(periodRes.latest.year);
+          setMonth(periodRes.latest.month);
+        }
       } catch {
         // Non-blocking reference fetch
+      } finally {
+        setPeriodBootstrapped(true);
       }
     }
     loadReferenceData();
@@ -106,9 +117,10 @@ export function DashboardAndAnalyticsModule({
   }
 
   useEffect(() => {
+    if (!periodBootstrapped) return;
     loadAnalytics();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [year, month, officeId, unitId, scheduleId, statusFilter, reviewFilter, selectedMetric]);
+  }, [periodBootstrapped, year, month, officeId, unitId, scheduleId, statusFilter, reviewFilter, selectedMetric]);
 
   if (!canViewAnalytics) {
     // Self-service personal dashboard for individual employees
@@ -121,8 +133,9 @@ export function DashboardAndAnalyticsModule({
         </div>
         <div style={{ display: "flex", gap: 12, marginBottom: 16 }}>
           <select value={year} onChange={(e) => setYear(Number(e.target.value))} style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid #cbd5e1" }}>
-            <option value={2026}>2026</option>
-            <option value={2025}>2025</option>
+            {Array.from({ length: 11 }, (_, idx) => 2030 - idx).map((yr) => (
+              <option key={yr} value={yr}>{yr}</option>
+            ))}
           </select>
           <select value={month} onChange={(e) => setMonth(Number(e.target.value))} style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid #cbd5e1" }}>
             {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
@@ -235,12 +248,49 @@ export function DashboardAndAnalyticsModule({
           </div>
         </div>
 
+        {availablePeriods.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 8,
+              marginBottom: 14,
+              padding: "8px 12px",
+              background: "#f8fafc",
+              borderRadius: 10,
+              border: "1px solid #e2e8f0",
+            }}
+          >
+            <span style={{ fontSize: 12, fontWeight: 700, color: "#0b3d91" }}>
+              Loaded Biometric Periods:
+            </span>
+            {availablePeriods.map((p) => {
+              const active = p.year === year && p.month === month;
+              return (
+                <button
+                  key={`${p.year}-${p.month}-${p.report_id}`}
+                  type="button"
+                  className={`btn btn-sm ${active ? "btn-primary" : "btn-outlined"}`}
+                  onClick={() => {
+                    setYear(p.year);
+                    setMonth(p.month);
+                  }}
+                >
+                  {p.year}-{String(p.month).padStart(2, "0")} ({p.rows_extracted} rows)
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div className="form-grid">
           <div className="field">
             <label>Reporting Year</label>
             <select value={year} onChange={(e) => setYear(Number(e.target.value))}>
-              <option value={2026}>2026</option>
-              <option value={2025}>2025</option>
+              {Array.from({ length: 11 }, (_, idx) => 2030 - idx).map((yr) => (
+                <option key={yr} value={yr}>{yr}</option>
+              ))}
             </select>
           </div>
           <div className="field">

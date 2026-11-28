@@ -1,14 +1,31 @@
 """
-Report Ingestion, Personnel Matching, Department Reconciliation, and Office Identification Service.
+Report Ingestion, Auto-Provisioning of New Biometric Personnel, Department Reconciliation,
+and Office Identification Service.
 """
+from datetime import date
 from typing import Optional
 
+from django.contrib.auth.hashers import make_password
 from django.db import models, transaction
 from django.utils import timezone
 
-from apps.core.models import Office, Role, User
+from apps.core.models import (
+    Office,
+    Role,
+    User,
+    UserRole,
+    generate_temporary_password,
+    generate_unique_username,
+)
 from apps.core.services import notify_roles, notify_users
-from apps.organization.models import DepartmentAlias, Employee, EmployeeAssignment
+from apps.organization.models import (
+    DepartmentAlias,
+    Employee,
+    EmployeeAssignment,
+    OrganizationalUnit,
+)
+from apps.organization.services import resolve_unit_lineage
+from apps.schedules.models import ScheduleAssignment, WorkSchedule
 
 from .models import ExtractedAttendanceRecord, ReportProcessingJob, UploadedReport
 from .parser import parse_zkteco_pdf_bytes
@@ -24,18 +41,201 @@ def _build_employee_lookup() -> tuple[dict[str, Employee], dict[str, list[Employ
     return exact_map, stripped_map
 
 
-def _resolve_employee_office_on_date(emp: Employee, target_date) -> Optional[Office]:
-    hist = (
-        EmployeeAssignment.objects.filter(employee=emp, effective_from__lte=target_date)
-        .filter(models.Q(effective_to__isnull=True) | models.Q(effective_to__gte=target_date))
-        .select_related("office")
-        .order_by("-effective_from", "-id")
-        .first()
+def _parse_biometric_name(raw_name: str, personnel_no: str) -> tuple[str, str, str]:
+    """
+    Splits ZKTeco name text into (first_name, middle_name, surname) cleanly,
+    handling full names, single names, blank names, and numeric ZKTeco first names (e.g. '15').
+    """
+    cleaned = " ".join((raw_name or "").strip().split())
+    if not cleaned:
+        return "Staff", "", f"PNO-{personnel_no}"
+
+    parts = cleaned.split(" ")
+    has_alpha = any(any(ch.isalpha() for ch in p) for p in parts)
+    if not has_alpha:
+        # Numeric ZKTeco first name (e.g. '15')
+        return f"Staff-{cleaned}", "", f"PNO-{personnel_no}"
+
+    if len(parts) == 1:
+        return parts[0][:80], "", f"PNO-{personnel_no}"[:80]
+    if len(parts) == 2:
+        return parts[0][:80], "", parts[1][:80]
+    return parts[0][:80], " ".join(parts[1:-1])[:80], parts[-1][:80]
+
+
+def _get_or_create_holding_unit() -> OrganizationalUnit:
+    unit = OrganizationalUnit.objects.filter(code="UNIT-ZK-IMPORTED").first()
+    if unit:
+        return unit
+    hq = (
+        OrganizationalUnit.objects.filter(parent__isnull=True).first()
+        or OrganizationalUnit.objects.order_by("id").first()
     )
-    return hist.office if hist else emp.office
+    return OrganizationalUnit.objects.create(
+        code="UNIT-ZK-IMPORTED",
+        name="Imported Biometric Staff (Pending Unit Mapping)",
+        unit_type="SUBSECTION",
+        parent=hq,
+        is_official_organogram=False,
+        is_archived=False,
+        description=(
+            "Operational holding unit for TBC employees automatically created during ZKTeco "
+            "biometric report import whose ZKTeco department label has not yet been mapped."
+        ),
+    )
 
 
-def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = None) -> ReportProcessingJob:
+def _auto_provision_missing_employees(
+    *,
+    missing_specs: dict[str, dict],
+    alias_cache: dict[str, DepartmentAlias],
+    device_office_map: dict[str, Office],
+    default_office: Office,
+    tazara_office: Optional[Office],
+    mikocheni_office: Optional[Office],
+    effective_start: date,
+    actor: Optional[User],
+) -> tuple[list[Employee], list[str]]:
+    if not missing_specs:
+        return [], []
+
+    unit_by_code_or_name: dict[str, OrganizationalUnit] = {}
+    for u in OrganizationalUnit.objects.filter(is_archived=False):
+        unit_by_code_or_name[u.code.strip().upper()] = u
+        unit_by_code_or_name[u.name.strip().upper()] = u
+
+    holding_unit: Optional[OrganizationalUnit] = None
+    default_schedule = (
+        WorkSchedule.objects.filter(code="SCHED_D", is_active=True).first()
+        or WorkSchedule.objects.filter(is_active=True).order_by("id").first()
+    )
+    emp_role = Role.objects.filter(code=Role.EMPLOYEE).first()
+
+    existing_usernames: set[str] = {
+        u.lower() for u in User.objects.values_list("username", flat=True)
+    }
+    # Pre-compute password hash once for fast bulk onboarding of hundreds of biometric personnel
+    shared_bootstrap_hash = make_password(generate_temporary_password())
+
+    created_employees: list[Employee] = []
+    created_pnos: list[str] = []
+    user_roles_to_create: list[UserRole] = []
+    emp_assignments_to_create: list[EmployeeAssignment] = []
+    sched_assignments_to_create: list[ScheduleAssignment] = []
+
+    for pno, spec in missing_specs.items():
+        src_dept = spec["source_department"]
+        dev_key = spec["source_device_id"]
+        raw_name = spec["source_first_name"]
+
+        # Resolve target OrganizationalUnit
+        alias_obj = alias_cache.get(src_dept) if src_dept else None
+        target_unit: Optional[OrganizationalUnit] = None
+        if alias_obj and alias_obj.status in {"CONFIRMED", "PROPOSED"} and alias_obj.organizational_unit_id:
+            target_unit = alias_obj.organizational_unit
+        elif src_dept and src_dept in unit_by_code_or_name:
+            target_unit = unit_by_code_or_name[src_dept]
+        else:
+            if holding_unit is None:
+                holding_unit = _get_or_create_holding_unit()
+            target_unit = holding_unit
+
+        # Resolve target Office
+        if dev_key and dev_key in device_office_map:
+            target_office = device_office_map[dev_key]
+        elif alias_obj and alias_obj.default_office_id:
+            target_office = alias_obj.default_office
+        elif tazara_office and ("TAZARA" in src_dept or "TAZARA" in dev_key):
+            target_office = tazara_office
+        elif mikocheni_office and ("MIKOCHENI" in src_dept or "MIKOCHENI" in dev_key):
+            target_office = mikocheni_office
+        else:
+            target_office = default_office
+
+        first_name, middle_name, surname = _parse_biometric_name(raw_name, pno)
+        full_name = " ".join(p for p in [first_name, middle_name, surname] if p)
+
+        uname = generate_unique_username(
+            first_name,
+            surname,
+            existing_checker=lambda candidate: candidate.lower() in existing_usernames,
+        )
+        existing_usernames.add(uname.lower())
+
+        user = User(
+            username=uname,
+            password=shared_bootstrap_hash,
+            email="",
+            full_name=full_name,
+            is_active=True,
+            must_change_password=True,
+        )
+        user.save()
+
+        if emp_role:
+            user_roles_to_create.append(
+                UserRole(user=user, role=emp_role, is_active=True, assigned_by=actor)
+            )
+
+        directorate, section, subsection = resolve_unit_lineage(target_unit)
+        emp = Employee.objects.create(
+            personnel_no=pno,
+            user=user,
+            first_name=first_name,
+            middle_name=middle_name,
+            surname=surname,
+            full_name=full_name,
+            office=target_office,
+            primary_unit=target_unit,
+            directorate=directorate,
+            section=section,
+            subsection=subsection,
+            job_title="Staff Member (Imported from Biometric Report)",
+            employment_status="ACTIVE",
+            default_schedule=default_schedule,
+            assignment_effective_date=effective_start,
+        )
+        created_employees.append(emp)
+        created_pnos.append(pno)
+
+        emp_assignments_to_create.append(
+            EmployeeAssignment(
+                employee=emp,
+                office=target_office,
+                organizational_unit=target_unit,
+                job_title=emp.job_title,
+                effective_from=effective_start,
+                is_primary=True,
+                change_reason=f"Auto-provisioned from ZKTeco biometric report import (Dept: {src_dept or 'N/A'}).",
+                recorded_by=actor,
+            )
+        )
+        if default_schedule:
+            sched_assignments_to_create.append(
+                ScheduleAssignment(
+                    employee=emp,
+                    schedule=default_schedule,
+                    effective_from=effective_start,
+                    reason="Default schedule assigned during ZKTeco biometric profile import.",
+                    assigned_by=actor,
+                )
+            )
+
+    if user_roles_to_create:
+        UserRole.objects.bulk_create(user_roles_to_create, ignore_conflicts=True, batch_size=500)
+    if emp_assignments_to_create:
+        EmployeeAssignment.objects.bulk_create(emp_assignments_to_create, batch_size=500)
+    if sched_assignments_to_create:
+        ScheduleAssignment.objects.bulk_create(sched_assignments_to_create, batch_size=500)
+
+    return created_employees, created_pnos
+
+
+def execute_report_processing(
+    report_id: int,
+    triggered_by_id: Optional[int] = None,
+    auto_create_employees: bool = True,
+) -> ReportProcessingJob:
     report = UploadedReport.objects.get(pk=report_id)
     actor = User.objects.filter(pk=triggered_by_id).first() if triggered_by_id else report.uploaded_by
 
@@ -87,11 +287,18 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
                 )
             return job
 
-        exact_emp_map, stripped_emp_map = _build_employee_lookup()
+        active_offices = list(Office.objects.filter(is_active=True).order_by("id"))
         device_office_map: dict[str, Office] = {}
-        for off in Office.objects.filter(is_active=True):
+        mikocheni_office: Optional[Office] = None
+        tazara_office: Optional[Office] = None
+        for off in active_offices:
+            if "MIKOCHENI" in off.code.upper() or "MIKOCHENI" in off.name.upper():
+                mikocheni_office = off
+            if "TAZARA" in off.code.upper() or "TAZARA" in off.name.upper():
+                tazara_office = off
             for dev_id in off.device_identifiers or []:
                 device_office_map[str(dev_id).strip().upper()] = off
+        default_office = mikocheni_office or (active_offices[0] if active_offices else Office.objects.first())
 
         alias_cache: dict[str, DepartmentAlias] = {
             a.source_label: a
@@ -101,11 +308,85 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
         unmapped_personnel: set[str] = set()
         unmapped_departments: set[str] = set()
         matched_emp_ids: set[int] = set()
+        auto_created_pnos: list[str] = []
         ambiguous_office_count = 0
         duplicate_rows_count = 0
         issues: list[dict] = list(parsed.warnings)
 
         with transaction.atomic():
+            exact_emp_map, stripped_emp_map = _build_employee_lookup()
+
+            # Register any newly discovered ZKTeco department labels first
+            for row in parsed.rows:
+                src_dept = " ".join((row.get("source_department") or "").strip().upper().split())
+                if src_dept and src_dept not in alias_cache:
+                    alias_cache[src_dept] = DepartmentAlias.objects.create(
+                        source_label=src_dept,
+                        status="UNMAPPED",
+                        notes=f"Auto-discovered unmapped ZKTeco label from {report.original_filename}.",
+                    )
+
+            # Auto-create Employee profiles for any new Personnel No. present in the imported report
+            if auto_create_employees and default_office is not None:
+                missing_specs: dict[str, dict] = {}
+                for row in parsed.rows:
+                    pno = str(row["personnel_no"]).strip()
+                    if not pno:
+                        continue
+                    emp = exact_emp_map.get(pno)
+                    if emp is None and pno.isdigit():
+                        candidates = stripped_emp_map.get(pno.lstrip("0") or "0", [])
+                        if len(candidates) == 1:
+                            emp = candidates[0]
+                    if emp is None and pno not in missing_specs:
+                        missing_specs[pno] = {
+                            "source_department": " ".join(
+                                (row.get("source_department") or "").strip().upper().split()
+                            ),
+                            "source_first_name": (row.get("source_first_name") or "").strip(),
+                            "source_device_id": (row.get("source_device_id") or "").strip().upper(),
+                        }
+                    elif emp is None and pno in missing_specs:
+                        # Enrich name/department if an earlier row had blank fields
+                        if not missing_specs[pno]["source_first_name"] and row.get("source_first_name"):
+                            missing_specs[pno]["source_first_name"] = str(row["source_first_name"]).strip()
+                        if not missing_specs[pno]["source_department"] and row.get("source_department"):
+                            missing_specs[pno]["source_department"] = " ".join(
+                                str(row["source_department"]).strip().upper().split()
+                            )
+
+                if missing_specs:
+                    eff_start = min(parsed.period_start or timezone.localdate(), date(2025, 1, 1))
+                    new_emps, auto_created_pnos = _auto_provision_missing_employees(
+                        missing_specs=missing_specs,
+                        alias_cache=alias_cache,
+                        device_office_map=device_office_map,
+                        default_office=default_office,
+                        tazara_office=tazara_office,
+                        mikocheni_office=mikocheni_office,
+                        effective_start=eff_start,
+                        actor=actor,
+                    )
+                    for ne in new_emps:
+                        exact_emp_map[ne.personnel_no] = ne
+                        norm_num = ne.personnel_no.lstrip("0") or "0"
+                        stripped_emp_map.setdefault(norm_num, []).append(ne)
+
+            # Preload EmployeeAssignment history in memory to avoid per-row SQL queries
+            assignments_by_emp: dict[int, list[EmployeeAssignment]] = {}
+            for ea in EmployeeAssignment.objects.select_related("office").order_by(
+                "-effective_from", "-id"
+            ):
+                assignments_by_emp.setdefault(ea.employee_id, []).append(ea)
+
+            def _office_on_date(emp_obj: Employee, target_d: date) -> Optional[Office]:
+                for ea in assignments_by_emp.get(emp_obj.id, []):
+                    if ea.effective_from <= target_d and (
+                        ea.effective_to is None or ea.effective_to >= target_d
+                    ):
+                        return ea.office
+                return emp_obj.office
+
             # Clean previous extracted rows and report-linked anomalies on reprocess
             ExtractedAttendanceRecord.objects.filter(report=report).delete()
             from apps.operations.models import AttendanceAnomaly
@@ -133,14 +414,7 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
                 alias_obj = None
                 if src_dept:
                     alias_obj = alias_cache.get(src_dept)
-                    if alias_obj is None:
-                        alias_obj = DepartmentAlias.objects.create(
-                            source_label=src_dept,
-                            status="UNMAPPED",
-                            notes=f"Auto-discovered unmapped ZKTeco label from {report.original_filename}.",
-                        )
-                        alias_cache[src_dept] = alias_obj
-                    if alias_obj.status in {"CONFIRMED", "PROPOSED"} and alias_obj.organizational_unit_id:
+                    if alias_obj and alias_obj.status in {"CONFIRMED", "PROPOSED"} and alias_obj.organizational_unit_id:
                         resolved_unit = alias_obj.organizational_unit
                         if alias_obj.status == "PROPOSED":
                             issues.append(
@@ -155,17 +429,15 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
                 elif emp is not None:
                     resolved_unit = emp.primary_unit
 
-                # Office identification without guessing
                 dev_key = (row.get("source_device_id") or "").strip().upper()
                 device_office = device_office_map.get(dev_key) if dev_key else None
-                emp_office = _resolve_employee_office_on_date(emp, row["attendance_date"]) if emp else None
+                emp_office = _office_on_date(emp, row["attendance_date"]) if emp else None
                 alias_office = alias_obj.default_office if (alias_obj and alias_obj.default_office_id) else None
 
                 office_ambiguous = False
                 resolved_office = None
                 if device_office and emp_office:
                     if device_office.id != emp_office.id:
-                        # Employee assigned to one office scanned at another office or ambiguous cross-office punch
                         resolved_office = emp_office
                         office_ambiguous = True
                     else:
@@ -188,10 +460,7 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
 
                 cin = row.get("first_check_in")
                 cout = row.get("last_check_out")
-                has_inconsistency = False
-                if cin and cout and cout < cin:
-                    # Only valid if employee is on an overnight shift; flagged for engine verification
-                    has_inconsistency = True
+                has_inconsistency = bool(cin and cout and cout < cin)
 
                 records_to_create.append(
                     ExtractedAttendanceRecord(
@@ -283,14 +552,12 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
                 )
 
             for m_date_str in parsed.missing_dates:
-                from datetime import date as dt_date
-
                 report_level_anomalies.append(
                     AttendanceAnomaly(
                         employee=None,
                         source_report=report,
                         personnel_no="",
-                        anomaly_date=dt_date.fromisoformat(m_date_str),
+                        anomaly_date=date.fromisoformat(m_date_str),
                         anomaly_type="MISSING_REPORTING_DATE",
                         severity="LOW",
                         status="OPEN",
@@ -305,7 +572,7 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
             report.reporting_period_start = parsed.period_start
             report.reporting_period_end = parsed.period_end
 
-            # Run deterministic attendance calculation across the reporting period
+            # Evaluate attendance across all matched & newly auto-created employees for the imported period
             from apps.operations.engine import recalculate_attendance_for_period
 
             calc_summary = recalculate_attendance_for_period(
@@ -343,6 +610,8 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
                 "extraction_method": parsed.extraction_method,
                 "rows_extracted": len(records_to_create),
                 "matched_employees": len(matched_emp_ids),
+                "auto_created_employees": len(auto_created_pnos),
+                "auto_created_personnel": sorted(auto_created_pnos),
                 "unmapped_personnel": sorted(unmapped_personnel),
                 "unmapped_departments": sorted(unmapped_departments),
                 "ambiguous_office_rows": ambiguous_office_count,
@@ -358,7 +627,8 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
             title=f"ZKTeco Report Processed: {report.original_filename}",
             message=(
                 f"Extracted {job.rows_extracted} rows ({report.reporting_period_start} to {report.reporting_period_end}). "
-                f"Matched {job.matched_employees_count} employees; {job.anomalies_detected_count} anomalies flagged."
+                f"Matched {job.matched_employees_count} employees ({len(auto_created_pnos)} new profiles auto-created); "
+                f"{job.anomalies_detected_count} anomalies flagged."
             ),
             category="REPORT_PROCESSING",
             link_path="/uploads",

@@ -8,7 +8,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.biometrics.models import ExtractedAttendanceRecord
+from apps.biometrics.models import ExtractedAttendanceRecord, UploadedReport
 from apps.core.models import Office
 from apps.core.permissions import (
     ActiveChangedPasswordPermission,
@@ -65,8 +65,32 @@ class AnalyticsOverviewView(APIView):
         user = request.user
         scope = get_user_scope(user)
 
-        year = int(request.query_params.get("year") or timezone.localdate().year)
-        month = int(request.query_params.get("month") or timezone.localdate().month)
+        available_periods = []
+        seen_periods: set[tuple[int, int]] = set()
+        for rep in (
+            UploadedReport.objects.filter(reporting_period_start__isnull=False)
+            .exclude(status__in=["FAILED", "QUEUED", "PROCESSING"])
+            .order_by("-created_at")[:25]
+        ):
+            p_dt = rep.reporting_period_start
+            p_key = (p_dt.year, p_dt.month)
+            if p_key not in seen_periods:
+                seen_periods.add(p_key)
+                available_periods.append(
+                    {
+                        "report_id": rep.id,
+                        "year": p_dt.year,
+                        "month": p_dt.month,
+                        "filename": rep.original_filename,
+                        "rows_extracted": (rep.summary or {}).get("rows_extracted", 0),
+                    }
+                )
+
+        default_year = available_periods[0]["year"] if available_periods else timezone.localdate().year
+        default_month = available_periods[0]["month"] if available_periods else timezone.localdate().month
+
+        year = int(request.query_params.get("year") or default_year)
+        month = int(request.query_params.get("month") or default_month)
         unit_id_raw = request.query_params.get("unit_id")
         office_id_raw = request.query_params.get("office_id")
         schedule_id_raw = request.query_params.get("schedule_id")
@@ -339,14 +363,33 @@ class AnalyticsOverviewView(APIView):
         else:
             drill_ids = emp_ids
 
-        drill_emps = (
+        drill_emps = list(
             Employee.objects.filter(id__in=drill_ids)
             .select_related("office", "primary_unit", "default_schedule")
-            .order_by("personnel_no")[:150]
+            .order_by("personnel_no")[:1000]
         )
+        drill_emp_ids = [e.id for e in drill_emps]
+        agg_by_emp: dict[int, dict] = {}
+        for row_agg in (
+            daily_qs.filter(employee_id__in=drill_emp_ids)
+            .values("employee_id")
+            .annotate(
+                on_time_days=Count("id", filter=Q(attendance_status__in=["ON_TIME", "PRESENT"])),
+                late_days=Count("id", filter=Q(attendance_status="LATE")),
+                official_duty_days=Count("id", filter=Q(attendance_status="OFFICIAL_DUTY")),
+                leave_days=Count("id", filter=Q(attendance_status__in=["APPROVED_LEAVE", "APPROVED_PERMISSION"])),
+                identical_timestamps=Count("id", filter=Q(biometric_quality="IDENTICAL_TIMESTAMPS")),
+                pending_reviews=Count(
+                    "id",
+                    filter=Q(hr_review_status__in=["PENDING_HR_VERIFICATION", "EXPLANATION_SUBMITTED"]),
+                ),
+            )
+        ):
+            agg_by_emp[row_agg["employee_id"]] = row_agg
+
         drilldown_records = []
         for e in drill_emps:
-            e_days = daily_qs.filter(employee_id=e.id)
+            st = agg_by_emp.get(e.id, {})
             drilldown_records.append(
                 {
                     "employee_id": e.id,
@@ -356,22 +399,19 @@ class AnalyticsOverviewView(APIView):
                     "office_name": e.office.name,
                     "unit_name": e.primary_unit.name,
                     "schedule_name": e.default_schedule.name if e.default_schedule_id else "Unassigned",
-                    "on_time_days": e_days.filter(attendance_status__in=["ON_TIME", "PRESENT"]).count(),
-                    "late_days": e_days.filter(attendance_status="LATE").count(),
-                    "official_duty_days": e_days.filter(attendance_status="OFFICIAL_DUTY").count(),
-                    "leave_days": e_days.filter(
-                        attendance_status__in=["APPROVED_LEAVE", "APPROVED_PERMISSION"]
-                    ).count(),
-                    "identical_timestamps": e_days.filter(biometric_quality="IDENTICAL_TIMESTAMPS").count(),
-                    "pending_reviews": e_days.filter(
-                        hr_review_status__in=["PENDING_HR_VERIFICATION", "EXPLANATION_SUBMITTED"]
-                    ).count(),
+                    "on_time_days": st.get("on_time_days", 0),
+                    "late_days": st.get("late_days", 0),
+                    "official_duty_days": st.get("official_duty_days", 0),
+                    "leave_days": st.get("leave_days", 0),
+                    "identical_timestamps": st.get("identical_timestamps", 0),
+                    "pending_reviews": st.get("pending_reviews", 0),
                 }
             )
 
         return Response(
             {
                 "period": {"year": year, "month": month},
+                "available_periods": available_periods,
                 "selected_unit": selected_unit_info,
                 "kpis": {
                     "total_assigned_employees": len(emp_ids),

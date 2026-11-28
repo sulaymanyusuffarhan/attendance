@@ -210,6 +210,44 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
         report: UploadedReport = self.get_object()
         return Response(ReportProcessingJobSerializer(report.processing_jobs.all(), many=True).data)
 
+    @action(
+        detail=False,
+        methods=["get"],
+        url_path="periods",
+        permission_classes=[ActiveChangedPasswordPermission],
+    )
+    def list_periods(self, request):
+        """
+        Returns available reporting periods from processed biometric uploads so Dashboard,
+        Analytics, Employee Profile, and Institutional Reports automatically default to
+        the latest uploaded ZKTeco report period.
+        """
+        reps = (
+            UploadedReport.objects.filter(reporting_period_start__isnull=False)
+            .exclude(status__in=["FAILED", "QUEUED", "PROCESSING"])
+            .order_by("-created_at")[:25]
+        )
+        periods = []
+        seen: set[tuple[int, int]] = set()
+        for r in reps:
+            dt = r.reporting_period_start
+            key = (dt.year, dt.month)
+            if key in seen:
+                continue
+            seen.add(key)
+            periods.append(
+                {
+                    "report_id": r.id,
+                    "year": dt.year,
+                    "month": dt.month,
+                    "period_start": str(r.reporting_period_start),
+                    "period_end": str(r.reporting_period_end or r.reporting_period_start),
+                    "filename": r.original_filename,
+                    "rows_extracted": (r.summary or {}).get("rows_extracted", 0),
+                }
+            )
+        return Response({"periods": periods, "latest": periods[0] if periods else None})
+
     @action(detail=False, methods=["get"], url_path="sample-pdf")
     def download_sample_pdf(self, request):
         from datetime import date
@@ -242,14 +280,24 @@ class ExtractedAttendanceRecordViewSet(viewsets.ReadOnlyModelViewSet):
         "office_ambiguous",
         "is_duplicate",
     ]
-    search_fields = ["personnel_no", "source_department", "source_first_name"]
+    search_fields = [
+        "personnel_no",
+        "source_department",
+        "source_first_name",
+        "matched_employee__full_name",
+    ]
 
     def get_queryset(self):
         user_perms = self.request.user.permission_codes()
         qs = ExtractedAttendanceRecord.objects.select_related(
             "matched_employee", "resolved_unit", "resolved_office"
-        )
-        if "biometrics.manage_imports" in user_perms or self.request.user.is_superuser:
+        ).order_by("attendance_date", "personnel_no", "id")
+        if (
+            "biometrics.manage_imports" in user_perms
+            or "hr.review_attendance" in user_perms
+            or "system.configure" in user_perms
+            or self.request.user.is_superuser
+        ):
             return qs
         emp_ids = filter_employees_by_scope(Employee.objects.all(), self.request.user).values_list("id", flat=True)
         return qs.filter(matched_employee_id__in=emp_ids)
