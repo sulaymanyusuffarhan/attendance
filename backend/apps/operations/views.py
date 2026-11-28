@@ -143,6 +143,11 @@ class OfficialDutyViewSet(viewsets.ModelViewSet):
             },
         )
 
+    def destroy(self, request, *args, **kwargs):
+        raise PermissionDenied(
+            "Official duty assignments cannot be deleted. Use the versioned amend/cancel action so historical audit records remain intact."
+        )
+
     @action(detail=True, methods=["post"], url_path="decide")
     def decide(self, request, pk=None):
         assert_has_permission(request.user, ["hr.approve_exceptions"])
@@ -219,6 +224,8 @@ class OfficialDutyViewSet(viewsets.ModelViewSet):
             "end_date": str(duty.end_date),
             "actual_return_date": str(duty.actual_return_date) if duty.actual_return_date else None,
             "destination": duty.destination,
+            "description": duty.description,
+            "remarks": duty.remarks,
             "status": duty.status,
         }
 
@@ -233,9 +240,15 @@ class OfficialDutyViewSet(viewsets.ModelViewSet):
             duty.destination = request.data["destination"]
         if "region" in request.data and request.data["region"]:
             duty.region = request.data["region"]
-        if "description" in request.data:
+        additional_note = (request.data.get("additional_explanation") or "").strip()
+        if additional_note:
+            stamp = timezone.now().strftime("%Y-%m-%d %H:%M")
+            entry = f"[{stamp} by {request.user.username}] {additional_note}"
+            duty.description = f"{duty.description}\n{entry}".strip() if duty.description else entry
+        elif "description" in request.data and request.data["description"]:
+            # Preserve existing description in amendment_history while recording updated description
             duty.description = request.data["description"]
-        if "remarks" in request.data:
+        if "remarks" in request.data and request.data["remarks"]:
             duty.remarks = request.data["remarks"]
 
         if duty.end_date < duty.start_date:
@@ -255,12 +268,14 @@ class OfficialDutyViewSet(viewsets.ModelViewSet):
                 "timestamp": timezone.now().isoformat(),
                 "actor": request.user.username,
                 "action": action_type,
+                "remarks": request.data.get("remarks") or additional_note or "",
                 "before": before_snapshot,
                 "after": {
                     "start_date": str(duty.start_date),
                     "end_date": str(duty.end_date),
                     "actual_return_date": str(duty.actual_return_date) if duty.actual_return_date else None,
                     "destination": duty.destination,
+                    "description": duty.description,
                     "status": duty.status,
                 },
             }
@@ -408,19 +423,43 @@ class LeaveRecordViewSet(viewsets.ModelViewSet):
         )
         return Response(LeaveRecordSerializer(rec).data)
 
+    def destroy(self, request, *args, **kwargs):
+        raise PermissionDenied(
+            "Leave records cannot be deleted. Use the versioned amend action so historical records remain intact."
+        )
+
     @action(detail=True, methods=["post"], url_path="amend")
     def amend(self, request, pk=None):
-        assert_has_permission(request.user, ["hr.approve_exceptions"])
+        assert_has_permission(request.user, ["hr.approve_exceptions", "duty.manage_assignments"])
         rec: LeaveRecord = self.get_object()
+        if not can_access_employee(request.user, rec.employee_id):
+            raise PermissionDenied("Employee is outside your authorized scope.")
         old_start, old_end = rec.start_date, rec.end_date
+        before_snapshot = {
+            "start_date": str(rec.start_date),
+            "end_date": str(rec.end_date),
+            "actual_return_date": str(rec.actual_return_date) if rec.actual_return_date else None,
+            "description": rec.description,
+            "status": rec.status,
+        }
+        action_type = (request.data.get("amendment_action") or "AMEND").upper()
         if request.data.get("start_date"):
             rec.start_date = _parse_iso_date(request.data["start_date"])
         if request.data.get("end_date"):
             rec.end_date = _parse_iso_date(request.data["end_date"])
         if "actual_return_date" in request.data:
             rec.actual_return_date = _parse_iso_date(request.data["actual_return_date"])
-        if "remarks" in request.data:
+        additional_note = (request.data.get("additional_explanation") or "").strip()
+        if additional_note:
+            stamp = timezone.now().strftime("%Y-%m-%d %H:%M")
+            entry = f"[{stamp} by {request.user.username}] {additional_note}"
+            rec.description = f"{rec.description}\n{entry}".strip() if rec.description else entry
+        if "remarks" in request.data and request.data["remarks"]:
             rec.remarks = request.data["remarks"]
+        if rec.end_date < rec.start_date:
+            return Response({"detail": "end_date cannot precede start_date."}, status=400)
+        if action_type == "CANCEL":
+            rec.status = "CANCELLED"
         rec.version += 1
         hist = list(rec.amendment_history or [])
         hist.append(
@@ -428,10 +467,16 @@ class LeaveRecordViewSet(viewsets.ModelViewSet):
                 "version": rec.version,
                 "timestamp": timezone.now().isoformat(),
                 "actor": request.user.username,
-                "action": "AMENDED",
-                "start_date": str(rec.start_date),
-                "end_date": str(rec.end_date),
-                "actual_return_date": str(rec.actual_return_date) if rec.actual_return_date else None,
+                "action": action_type,
+                "remarks": request.data.get("remarks") or additional_note or "",
+                "before": before_snapshot,
+                "after": {
+                    "start_date": str(rec.start_date),
+                    "end_date": str(rec.end_date),
+                    "actual_return_date": str(rec.actual_return_date) if rec.actual_return_date else None,
+                    "description": rec.description,
+                    "status": rec.status,
+                },
             }
         )
         rec.amendment_history = hist
@@ -660,19 +705,59 @@ class AttendanceExceptionRequestViewSet(viewsets.ModelViewSet):
         )
         return Response(AttendanceExceptionRequestSerializer(req_obj).data)
 
+    def destroy(self, request, *args, **kwargs):
+        raise PermissionDenied(
+            "Attendance exception requests and explanations cannot be deleted. Use the versioned amend/cancel action so previous history is preserved."
+        )
+
     @action(detail=True, methods=["post"], url_path="amend")
     def amend(self, request, pk=None):
-        assert_has_permission(request.user, ["hr.approve_exceptions"])
         req_obj: AttendanceExceptionRequest = self.get_object()
+        self_emp = getattr(request.user, "employee_profile", None)
+        is_self = bool(self_emp and self_emp.id == req_obj.employee_id)
+        if not is_self:
+            assert_has_permission(
+                request.user,
+                ["hr.approve_exceptions", "duty.manage_assignments", "duty.submit_verification", "hr.review_attendance"],
+            )
+            if not can_access_employee(request.user, req_obj.employee_id):
+                raise PermissionDenied("Employee is outside your authorized scope.")
+
         old_start, old_end = req_obj.start_date, req_obj.end_date
+        before_snapshot = {
+            "start_date": str(req_obj.start_date),
+            "end_date": str(req_obj.end_date),
+            "actual_return_date": str(req_obj.actual_return_date) if req_obj.actual_return_date else None,
+            "description": req_obj.description,
+            "status": req_obj.status,
+            "hr_remarks": req_obj.hr_remarks,
+        }
+
+        action_type = (request.data.get("amendment_action") or "AMENDED").upper()
         if request.data.get("start_date"):
             req_obj.start_date = _parse_iso_date(request.data["start_date"])
         if request.data.get("end_date"):
             req_obj.end_date = _parse_iso_date(request.data["end_date"])
         if "actual_return_date" in request.data:
             req_obj.actual_return_date = _parse_iso_date(request.data["actual_return_date"])
-        if "hr_remarks" in request.data:
-            req_obj.hr_remarks = request.data["hr_remarks"]
+        if req_obj.end_date < req_obj.start_date:
+            return Response({"detail": "end_date cannot precede start_date."}, status=400)
+
+        # Append follow-up explanation without deleting previous explanation text!
+        additional_exp = (request.data.get("additional_explanation") or "").strip()
+        if additional_exp:
+            stamp = timezone.now().strftime("%Y-%m-%d %H:%M")
+            entry = f"[{stamp} by {request.user.username}] {additional_exp}"
+            req_obj.description = f"{req_obj.description}\n{entry}".strip() if req_obj.description else entry
+            if req_obj.status == "ADDITIONAL_INFO_REQUIRED":
+                req_obj.status = "PENDING_REVIEW"
+
+        if "hr_remarks" in request.data and request.data["hr_remarks"]:
+            if "hr.approve_exceptions" in request.user.permission_codes() or request.user.is_superuser:
+                req_obj.hr_remarks = request.data["hr_remarks"]
+        if action_type == "CANCEL":
+            req_obj.status = "CANCELLED"
+
         req_obj.version += 1
         hist = list(req_obj.amendment_history or [])
         hist.append(
@@ -680,10 +765,16 @@ class AttendanceExceptionRequestViewSet(viewsets.ModelViewSet):
                 "version": req_obj.version,
                 "timestamp": timezone.now().isoformat(),
                 "actor": request.user.username,
-                "action": "AMENDED",
-                "start_date": str(req_obj.start_date),
-                "end_date": str(req_obj.end_date),
-                "actual_return_date": str(req_obj.actual_return_date) if req_obj.actual_return_date else None,
+                "action": action_type,
+                "remarks": request.data.get("remarks") or additional_exp or request.data.get("hr_remarks") or "",
+                "before": before_snapshot,
+                "after": {
+                    "start_date": str(req_obj.start_date),
+                    "end_date": str(req_obj.end_date),
+                    "actual_return_date": str(req_obj.actual_return_date) if req_obj.actual_return_date else None,
+                    "description": req_obj.description,
+                    "status": req_obj.status,
+                },
             }
         )
         req_obj.amendment_history = hist
@@ -700,6 +791,8 @@ class AttendanceExceptionRequestViewSet(viewsets.ModelViewSet):
             target_type="AttendanceExceptionRequest",
             target_id=req_obj.id,
             request=request,
+            before_state=before_snapshot,
+            after_state={"version": req_obj.version, "action": action_type},
         )
         return Response(AttendanceExceptionRequestSerializer(req_obj).data)
 
@@ -776,26 +869,62 @@ class AttendanceAnomalyViewSet(viewsets.ReadOnlyModelViewSet):
         if not explanation:
             return Response({"detail": "Explanation text is required."}, status=400)
 
-        anomaly.employee_explanation = explanation
+        stamp = timezone.now().strftime("%Y-%m-%d %H:%M")
+        formatted_entry = f"[{stamp} by {request.user.username}] {explanation}"
+        if anomaly.employee_explanation:
+            anomaly.employee_explanation = f"{anomaly.employee_explanation}\n{formatted_entry}"
+        else:
+            anomaly.employee_explanation = formatted_entry
         anomaly.status = "EXPLANATION_SUBMITTED"
         anomaly.save(update_fields=["employee_explanation", "status"])
 
-        # Also create an auditable AttendanceExceptionRequest if not already filed for that date
+        # Append to existing AttendanceExceptionRequest for this employee+date if present, otherwise create one
         reason_map = {
             "IDENTICAL_TIMESTAMPS": "IDENTICAL_TIMESTAMPS",
             "MISSING_CHECK_IN": "MISSING_CHECK_IN",
             "MISSING_CHECK_OUT": "MISSING_CHECK_OUT",
         }
-        AttendanceExceptionRequest.objects.create(
-            employee=anomaly.employee,
-            submitted_by=request.user,
-            is_on_behalf=(getattr(request.user, "employee_profile", None) != anomaly.employee),
-            reason_category=reason_map.get(anomaly.anomaly_type, "OTHER"),
-            start_date=anomaly.anomaly_date,
-            end_date=anomaly.anomaly_date,
-            description=explanation,
-            status="SUBMITTED",
+        existing_exc = (
+            AttendanceExceptionRequest.objects.filter(
+                employee=anomaly.employee,
+                start_date=anomaly.anomaly_date,
+                end_date=anomaly.anomaly_date,
+            )
+            .exclude(status="CANCELLED")
+            .order_by("-id")
+            .first()
         )
+        if existing_exc:
+            prev_desc = existing_exc.description
+            existing_exc.description = f"{prev_desc}\n{formatted_entry}".strip() if prev_desc else formatted_entry
+            existing_exc.version += 1
+            hist = list(existing_exc.amendment_history or [])
+            hist.append(
+                {
+                    "version": existing_exc.version,
+                    "timestamp": timezone.now().isoformat(),
+                    "actor": request.user.username,
+                    "action": "EXPLANATION_APPENDED",
+                    "remarks": explanation,
+                    "before": {"description": prev_desc},
+                    "after": {"description": existing_exc.description},
+                }
+            )
+            existing_exc.amendment_history = hist
+            if existing_exc.status == "ADDITIONAL_INFO_REQUIRED":
+                existing_exc.status = "PENDING_REVIEW"
+            existing_exc.save()
+        else:
+            AttendanceExceptionRequest.objects.create(
+                employee=anomaly.employee,
+                submitted_by=request.user,
+                is_on_behalf=(getattr(request.user, "employee_profile", None) != anomaly.employee),
+                reason_category=reason_map.get(anomaly.anomaly_type, "OTHER"),
+                start_date=anomaly.anomaly_date,
+                end_date=anomaly.anomaly_date,
+                description=formatted_entry,
+                status="SUBMITTED",
+            )
         if anomaly.daily_summary_id:
             AttendanceDailySummary.objects.filter(pk=anomaly.daily_summary_id).update(
                 hr_review_status="EXPLANATION_SUBMITTED"

@@ -58,6 +58,20 @@ class Command(BaseCommand):
             )
 
         if Employee.objects.filter(personnel_no="000000001").exists():
+            # Ensure Broadcasting Systems Team also has its dedicated Team Lead wired idempotently
+            bcast_lead = Employee.objects.filter(personnel_no="000000006").first()
+            if bcast_lead and units.get("TEAM-BCAST"):
+                if units["TEAM-BCAST"].head_employee_id != bcast_lead.id:
+                    units["TEAM-BCAST"].head_employee = bcast_lead
+                    units["TEAM-BCAST"].save(update_fields=["head_employee"])
+                tl_role = Role.objects.filter(code=Role.TEAM_LEAD).first()
+                if tl_role and bcast_lead.user_id:
+                    UserRole.objects.get_or_create(
+                        user_id=bcast_lead.user_id,
+                        role=tl_role,
+                        organizational_unit=units["TEAM-BCAST"],
+                        defaults={"is_active": True},
+                    )
             self.stdout.write(self.style.SUCCESS("Development sample data is already seeded."))
             return
 
@@ -91,7 +105,7 @@ class Command(BaseCommand):
             ("000000003", "Juma", "S.", "Nchimbi", mik, "DIR-TECH", "Director of Technical Services", "SCHED_D", [(Role.DIRECTOR, "DIR-TECH")]),
             ("000000004", "Halima", "M.", "Kassim", mik, "SEC-ICT", "ICT Services Section Manager", "SCHED_D", [(Role.SECTION_MANAGER, "SEC-ICT")]),
             ("000000005", "Kelvin", "P.", "Mushi", mik, "TEAM-NETSEC", "Network & Security Team Lead", "SCHED_A", [(Role.TEAM_LEAD, "TEAM-NETSEC"), (Role.SHIFT_COORDINATOR, "SEC-ICT")]),
-            ("000000006", "Zawadi", "R.", "Komba", mik, "TEAM-BCAST", "Master Control Transmission Engineer", "SCHED_C", []),
+            ("000000006", "Zawadi", "R.", "Komba", mik, "TEAM-BCAST", "Broadcasting Systems Team Lead", "SCHED_C", [(Role.TEAM_LEAD, "TEAM-BCAST")]),
             ("000000007", "Omary", "H.", "Saidi", mik, "SEC-STUDIO", "Studio Broadcast Technician", "SCHED_B", []),
             ("000000008", "Rehema", "L.", "Mtui", mik, "SEC-TV-ED", "Senior Television Field Reporter", "SCHED_D", []),
             ("000000009", "Daudi", "E.", "Mwinyi", taz, "SEC-PUB-RAD", "Radio Broadcast Producer", "SCHED_D", [(Role.SECTION_MANAGER, "SEC-PUB-RAD")]),
@@ -141,6 +155,8 @@ class Command(BaseCommand):
         units["SEC-ICT"].save(update_fields=["head_employee"])
         units["TEAM-NETSEC"].head_employee = emp_map["000000005"]
         units["TEAM-NETSEC"].save(update_fields=["head_employee"])
+        units["TEAM-BCAST"].head_employee = emp_map["000000006"]
+        units["TEAM-BCAST"].save(update_fields=["head_employee"])
         units["SEC-PUB-RAD"].head_employee = emp_map["000000009"]
         units["SEC-PUB-RAD"].save(update_fields=["head_employee"])
 

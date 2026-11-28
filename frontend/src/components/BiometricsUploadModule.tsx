@@ -162,7 +162,7 @@ export function BiometricsUploadModule({ user }: Props) {
   return (
     <div>
       <div className="notice-banner">
-        <strong>ZKTeco Biometric Ingestion Pipeline (ZKTime Web 2.0.4.14958 — First In Last Out):</strong> Upload one combined monthly PDF covering Mikocheni and Tazara. Files are SHA-256 hashed to prevent duplicate imports, scanned against malicious active PDF payloads, matched by <code>Personnel No.</code>, and stored separately from deterministic daily summaries.
+        <strong>100% Standalone / Offline ZKTeco PDF Ingestion (No Live ZKTeco Server Connection Required):</strong> Both in live TBC production and on local Windows Docker Desktop laptops, TBC-AIHRMS operates completely decoupled from the ZKTeco server. IT Administrators simply export the combined monthly <code>First In Last Out</code> PDF from <code>ZKTime Web 2.0.4.14958</code> (Mikocheni &amp; Tazara) and upload it here. Files are SHA-256 hashed against duplicates, matched by <code>Personnel No.</code>, and never treat identical check-in/check-out timestamps as proof of absenteeism.
       </div>
 
       {error && <div className="alert-error">{error}</div>}

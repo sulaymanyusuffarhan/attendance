@@ -347,3 +347,55 @@ def seed_official_tbc_structure():
         )
 
     return {"mikocheni": mikocheni, "tazara": tazara, "units": unit_map}
+
+
+def sync_unit_leader_role(
+    unit: OrganizationalUnit,
+    *,
+    previous_head_id: Optional[int] = None,
+    actor: Optional[User] = None,
+) -> None:
+    """
+    Automatically synchronizes scoped leadership RBAC roles (TEAM_LEAD for operational
+    SUBSECTION/TEAM, SECTION_MANAGER for SECTION, DIRECTOR for DIRECTORATE/UNIT) whenever
+    a unit's head_employee / Team Lead is assigned or updated.
+    """
+    role_code_by_type = {
+        "TEAM": Role.TEAM_LEAD,
+        "SUBSECTION": Role.TEAM_LEAD,
+        "SECTION": Role.SECTION_MANAGER,
+        "DIRECTORATE": Role.DIRECTOR,
+        "UNIT": Role.DIRECTOR,
+    }
+    target_role_code = role_code_by_type.get(unit.unit_type)
+    if not target_role_code:
+        return
+
+    role_obj = Role.objects.filter(code=target_role_code).first()
+    if not role_obj:
+        return
+
+    if previous_head_id and previous_head_id != unit.head_employee_id:
+        prev_emp = Employee.objects.filter(pk=previous_head_id).first()
+        if prev_emp and prev_emp.user_id:
+            UserRole.objects.filter(
+                user_id=prev_emp.user_id,
+                role=role_obj,
+                organizational_unit=unit,
+                is_active=True,
+            ).update(is_active=False)
+
+    if unit.head_employee_id:
+        head_emp = Employee.objects.select_related("user").filter(pk=unit.head_employee_id).first()
+        if head_emp and head_emp.user_id:
+            ur, created = UserRole.objects.get_or_create(
+                user=head_emp.user,
+                role=role_obj,
+                organizational_unit=unit,
+                defaults={"is_active": True, "assigned_by": actor},
+            )
+            if not created and not ur.is_active:
+                ur.is_active = True
+                ur.assigned_by = actor
+                ur.save(update_fields=["is_active", "assigned_by"])
+

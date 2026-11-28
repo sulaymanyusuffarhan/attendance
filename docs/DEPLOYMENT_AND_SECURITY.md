@@ -3,7 +3,9 @@
 
 ---
 
-## 1. Separation of Environments
+## 1. Separation of Environments & Standalone Air-Gapped ZKTeco Architecture
+
+> **Zero Live ZKTeco Server Dependency (Development & Production):** TBC-AIHRMS is intentionally architected to operate **100% standalone without any direct network, database, or API connection to the ZKTeco server** — both on local Windows Docker Desktop laptops and on the live TBC production server. Monthly combined `First In Last Out` PDF reports exported from `ZKTime Web 2.0.4.14958` are uploaded directly through the web interface over HTTPS.
 
 | Environment | `DJANGO_ENV` | Database | Debug | Seed Sample Data | HTTPS / HSTS |
 | :--- | :--- | :--- | :--- | :--- | :--- |
