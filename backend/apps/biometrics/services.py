@@ -56,15 +56,26 @@ def execute_report_processing(report_id: int, triggered_by_id: Optional[int] = N
         parsed = parse_zkteco_pdf_bytes(pdf_bytes)
 
         if not parsed.rows:
+            preview_hint = (
+                f" Detected page text preview: {' | '.join(parsed.diagnostic_preview[:4])}"
+                if parsed.diagnostic_preview
+                else " No readable text or OCR tokens were detected on any page."
+            )
             job.status = "FAILED"
             job.extraction_method = parsed.extraction_method
             job.pages_processed = parsed.page_count
-            job.error_message = "No ZKTeco First-In-Last-Out attendance rows could be extracted from the PDF."
+            job.error_message = (
+                "No ZKTeco attendance rows could be extracted from the PDF." + preview_hint
+            )
             job.issues = parsed.warnings
             job.completed_at = timezone.now()
             job.save()
             report.status = "FAILED"
-            report.summary = {"error": job.error_message, "warnings": parsed.warnings}
+            report.summary = {
+                "error": job.error_message,
+                "warnings": parsed.warnings,
+                "diagnostic_preview": parsed.diagnostic_preview,
+            }
             report.save(update_fields=["status", "summary", "updated_at"])
             if actor:
                 notify_users(

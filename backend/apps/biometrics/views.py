@@ -71,7 +71,10 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=["post"], url_path="upload")
     def upload_pdf(self, request):
-        assert_has_permission(request.user, ["biometrics.upload_report"])
+        assert_has_permission(
+            request.user,
+            ["biometrics.upload_report", "org.manage_official_structure", "system.configure"],
+        )
         upload = request.FILES.get("file")
         if not upload:
             return Response({"detail": "PDF file is required under field 'file'."}, status=400)
@@ -92,14 +95,34 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
             )
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        force_reprocess = str(request.data.get("force_reprocess", "")).lower() in {"1", "true", "yes"}
         existing = UploadedReport.objects.filter(sha256_hash=sha256_hash).first()
         if existing:
+            if existing.status in {"FAILED", "QUEUED"} or force_reprocess:
+                safe_name = upload.name.replace("..", "").replace("/", "_").replace("\\", "_")
+                if not existing.file or not existing.file.storage.exists(existing.file.name):
+                    existing.file.save(safe_name, ContentFile(raw_bytes), save=False)
+                existing.status = "QUEUED"
+                existing.save(update_fields=["file", "status", "updated_at"])
+                _dispatch_report_processing(existing.id, request.user.id)
+                existing.refresh_from_db()
+                record_audit(
+                    actor=request.user,
+                    action="REPORT_REPROCESSED_ON_REUPLOAD",
+                    module="BIOMETRICS",
+                    target_type="UploadedReport",
+                    target_id=existing.id,
+                    request=request,
+                    after_state={"filename": existing.original_filename, "sha256": sha256_hash},
+                )
+                return Response(UploadedReportSerializer(existing).data, status=status.HTTP_200_OK)
+
             return Response(
                 {
                     "detail": (
                         f"Duplicate report prevented: an identical PDF ('{existing.original_filename}', "
-                        f"uploaded {existing.created_at.strftime('%Y-%m-%d %H:%M')}) already exists. "
-                        "Use the Reprocess action if you need to re-run reconciliation."
+                        f"uploaded {existing.created_at.strftime('%Y-%m-%d %H:%M')}) already exists with status {existing.status}. "
+                        "Click Reprocess if you want to re-run reconciliation."
                     ),
                     "existing_report_id": existing.id,
                     "sha256_hash": sha256_hash,
@@ -137,7 +160,16 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="reprocess")
     def reprocess(self, request, pk=None):
-        assert_has_permission(request.user, ["biometrics.manage_imports", "biometrics.upload_report"])
+        assert_has_permission(
+            request.user,
+            [
+                "biometrics.manage_imports",
+                "biometrics.upload_report",
+                "org.manage_official_structure",
+                "hr.review_attendance",
+                "system.configure",
+            ],
+        )
         report: UploadedReport = self.get_object()
         report.status = "QUEUED"
         report.save(update_fields=["status", "updated_at"])

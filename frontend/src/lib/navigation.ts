@@ -25,7 +25,12 @@ export const MAIN_NAVIGATION: NavItemSpec[] = [
     number: 2,
     label: "Report Upload & Processing",
     group: "Biometrics & Structure",
-    requiredAnyPermissions: ["biometrics.upload_report", "biometrics.manage_imports", "hr.review_attendance"],
+    requiredAnyPermissions: [
+      "biometrics.upload_report",
+      "biometrics.manage_imports",
+      "hr.review_attendance",
+      "system.configure",
+    ],
   },
   {
     id: "organization",

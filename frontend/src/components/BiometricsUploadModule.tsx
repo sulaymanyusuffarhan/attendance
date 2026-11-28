@@ -10,13 +10,20 @@ interface Props {
 }
 
 export function BiometricsUploadModule({ user }: Props) {
-  const canUpload = user.permissions.includes("biometrics.upload_report");
+  const canUpload =
+    user.permissions.includes("biometrics.upload_report") ||
+    user.permissions.includes("org.manage_official_structure") ||
+    user.permissions.includes("system.configure");
   const canManageImports =
     user.permissions.includes("biometrics.manage_imports") ||
-    user.permissions.includes("org.manage_official_structure");
+    user.permissions.includes("biometrics.upload_report") ||
+    user.permissions.includes("org.manage_official_structure") ||
+    user.permissions.includes("hr.review_attendance") ||
+    user.permissions.includes("system.configure");
   const canConfirmAlias =
     user.permissions.includes("org.manage_official_structure") ||
-    user.permissions.includes("hr.manage_employees");
+    user.permissions.includes("hr.manage_employees") ||
+    user.permissions.includes("system.configure");
 
   const [reports, setReports] = useState<any[]>([]);
   const [aliases, setAliases] = useState<any[]>([]);
@@ -26,6 +33,7 @@ export function BiometricsUploadModule({ user }: Props) {
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [reprocessingId, setReprocessingId] = useState<number | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -69,11 +77,11 @@ export function BiometricsUploadModule({ user }: Props) {
 
   async function waitForReportCompletion(initial: any): Promise<any> {
     let current = initial;
-    for (let attempt = 0; attempt < 15; attempt += 1) {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
       if (current.status !== "QUEUED" && current.status !== "PROCESSING") {
         return current;
       }
-      await new Promise((r) => setTimeout(r, 800));
+      await new Promise((r) => setTimeout(r, 1000));
       try {
         current = await apiFetch(`/api/biometrics/reports/${initial.id}/`);
       } catch {
@@ -97,12 +105,19 @@ export function BiometricsUploadModule({ user }: Props) {
         body: fd,
       });
       const completed = await waitForReportCompletion(created);
-      setMessage(
-        `Uploaded & processed '${completed.original_filename}' (${completed.summary?.rows_extracted ?? 0} rows extracted — status: ${completed.status}).`
-      );
-      setSelectedFile(null);
       await loadAll();
       await inspectReport(completed);
+      if (completed.status === "FAILED") {
+        setError(
+          completed.summary?.error ||
+            `Processing failed for '${completed.original_filename}'. Inspect diagnostic details below.`
+        );
+      } else {
+        setMessage(
+          `Uploaded & processed '${completed.original_filename}' (${completed.summary?.rows_extracted ?? 0} rows extracted — status: ${completed.status}).`
+        );
+        setSelectedFile(null);
+      }
     } catch (err: any) {
       setError(err?.message || "Upload failed.");
     } finally {
@@ -113,15 +128,28 @@ export function BiometricsUploadModule({ user }: Props) {
   async function handleReprocess(reportId: number) {
     setError(null);
     setMessage(null);
+    setReprocessingId(reportId);
     try {
       const updated = await apiFetch(`/api/biometrics/reports/${reportId}/reprocess/`, {
         method: "POST",
       });
-      setMessage(`Reprocessed '${updated.original_filename}' cleanly.`);
+      const completed = await waitForReportCompletion(updated);
       await loadAll();
-      await inspectReport(updated);
+      await inspectReport(completed);
+      if (completed.status === "FAILED") {
+        setError(
+          completed.summary?.error ||
+            `Reprocessing failed for '${completed.original_filename}'.`
+        );
+      } else {
+        setMessage(
+          `Reprocessed '${completed.original_filename}' (${completed.summary?.rows_extracted ?? 0} rows extracted — status: ${completed.status}).`
+        );
+      }
     } catch (err: any) {
       setError(err?.message || "Reprocessing failed.");
+    } finally {
+      setReprocessingId(null);
     }
   }
 
@@ -267,8 +295,13 @@ export function BiometricsUploadModule({ user }: Props) {
                       <FileText size={12} /> Inspect
                     </button>
                     {canManageImports && (
-                      <button className="btn btn-tonal btn-sm" onClick={() => handleReprocess(r.id)}>
-                        <RefreshCw size={12} /> Reprocess
+                      <button
+                        className="btn btn-tonal btn-sm"
+                        disabled={reprocessingId === r.id}
+                        onClick={() => handleReprocess(r.id)}
+                      >
+                        <RefreshCw size={12} />
+                        {reprocessingId === r.id ? "Reprocessing..." : "Reprocess"}
                       </button>
                     )}
                     {r.status !== "APPROVED_FOR_HR" && r.status !== "FAILED" && (
@@ -293,10 +326,15 @@ export function BiometricsUploadModule({ user }: Props) {
                 Extracted Raw Biometric Rows — {selectedReport.original_filename}
               </h3>
               <p className="md-card-subtitle">
-                Raw ZKTeco source fields preserved verbatim (Notice numeric First Name e.g. &ldquo;15&rdquo; matched accurately via Personnel No.)
+                Extraction method: <code>{selectedReport.summary?.extraction_method || "AUTO"}</code> • Raw ZKTeco source fields preserved verbatim
               </p>
             </div>
           </div>
+          {selectedReport.status === "FAILED" && selectedReport.summary?.error && (
+            <div className="alert-error" style={{ marginBottom: 12 }}>
+              <strong>Extraction Diagnostic:</strong> {selectedReport.summary.error}
+            </div>
+          )}
           <div className="table-wrap" style={{ maxHeight: 340, overflowY: "auto" }}>
             <table className="data-table">
               <thead>
