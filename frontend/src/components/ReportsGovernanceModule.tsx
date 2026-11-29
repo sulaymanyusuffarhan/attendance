@@ -15,8 +15,11 @@ interface Props {
 export function ReportsGovernanceModule({ user, section, onNotificationsUpdated }: Props) {
   const [catalog, setCatalog] = useState<any[]>([]);
   const [reportCode, setReportCode] = useState("INSTITUTIONAL_MONTHLY");
+  const [reportPeriodMode, setReportPeriodMode] = useState<"month" | "range">("month");
   const [year, setYear] = useState(2026);
   const [month, setMonth] = useState(11);
+  const [startDate, setStartDate] = useState("2026-11-01");
+  const [endDate, setEndDate] = useState("2026-11-30");
   const [unitId, setUnitId] = useState("");
   const [officeId, setOfficeId] = useState("");
   const [units, setUnits] = useState<any[]>([]);
@@ -54,8 +57,14 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
           setUnits(unwrapList(unitRes));
           setOffices(unwrapList(offRes));
           if (periodRes?.latest) {
-            setYear(periodRes.latest.year);
-            setMonth(periodRes.latest.month);
+            const y = periodRes.latest.year;
+            const m = periodRes.latest.month;
+            const lastDay = new Date(y, m, 0).getDate();
+            const mm = String(m).padStart(2, "0");
+            setYear(y);
+            setMonth(m);
+            setStartDate(`${y}-${mm}-01`);
+            setEndDate(`${y}-${mm}-${String(lastDay).padStart(2, "0")}`);
           }
         })
         .catch((e) => setError(e.message));
@@ -91,17 +100,22 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
     if (section === "reports") {
       const params = new URLSearchParams({
         report_code: reportCode,
-        year: String(year),
-        month: String(month),
         export_format: "json",
       });
+      if (reportPeriodMode === "range" && startDate && endDate) {
+        params.set("start_date", startDate);
+        params.set("end_date", endDate);
+      } else {
+        params.set("year", String(year));
+        params.set("month", String(month));
+      }
       if (unitId) params.set("unit_id", unitId);
       if (officeId) params.set("office_id", officeId);
       apiFetch(`/api/analytics/reports/generate/?${params.toString()}`)
         .then(setReportPreview)
         .catch((e) => setError(e.message));
     }
-  }, [section, reportCode, year, month, unitId, officeId]);
+  }, [section, reportCode, reportPeriodMode, year, month, startDate, endDate, unitId, officeId]);
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -120,15 +134,24 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
   function downloadReport(fmt: "pdf" | "xlsx" | "csv") {
     const params = new URLSearchParams({
       report_code: reportCode,
-      year: String(year),
-      month: String(month),
       export_format: fmt,
     });
+    if (reportPeriodMode === "range" && startDate && endDate) {
+      params.set("start_date", startDate);
+      params.set("end_date", endDate);
+    } else {
+      params.set("year", String(year));
+      params.set("month", String(month));
+    }
     if (unitId) params.set("unit_id", unitId);
     if (officeId) params.set("office_id", officeId);
+    const labelSlug =
+      reportPeriodMode === "range" && startDate && endDate
+        ? `${startDate}_to_${endDate}`
+        : `${year}_${month}`;
     apiDownloadFile(
       `/api/analytics/reports/generate/?${params.toString()}`,
-      `tbc_${reportCode.toLowerCase()}_${year}_${month}.${fmt}`
+      `tbc_${reportCode.toLowerCase()}_${labelSlug}.${fmt}`
     );
   }
 
@@ -142,6 +165,23 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
         {error && <div className="alert-error">{error}</div>}
 
         <div className="md-card" style={{ marginBottom: 20 }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap", alignItems: "center" }}>
+            <span style={{ fontSize: 12.5, fontWeight: 650, color: "#0b3d91" }}>Reporting Window:</span>
+            <button
+              type="button"
+              className={`btn btn-sm ${reportPeriodMode === "month" ? "btn-primary" : "btn-outlined"}`}
+              onClick={() => setReportPeriodMode("month")}
+            >
+              Single Month
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${reportPeriodMode === "range" ? "btn-primary" : "btn-outlined"}`}
+              onClick={() => setReportPeriodMode("range")}
+            >
+              Custom Date Range
+            </button>
+          </div>
           <div className="form-grid" style={{ marginBottom: 14 }}>
             <div className="field">
               <label>Select Institutional Report (1 – 17)</label>
@@ -153,22 +193,37 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
                 ))}
               </select>
             </div>
-            <div className="field">
-              <label>Year</label>
-              <select value={year} onChange={(e) => setYear(Number(e.target.value))}>
-                {Array.from({ length: 11 }, (_, idx) => 2030 - idx).map((yr) => (
-                  <option key={yr} value={yr}>{yr}</option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label>Month</label>
-              <select value={month} onChange={(e) => setMonth(Number(e.target.value))}>
-                {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                  <option key={m} value={m}>Month {m}</option>
-                ))}
-              </select>
-            </div>
+            {reportPeriodMode === "month" ? (
+              <>
+                <div className="field">
+                  <label>Year</label>
+                  <select value={year} onChange={(e) => setYear(Number(e.target.value))}>
+                    {Array.from({ length: 11 }, (_, idx) => 2030 - idx).map((yr) => (
+                      <option key={yr} value={yr}>{yr}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Month</label>
+                  <select value={month} onChange={(e) => setMonth(Number(e.target.value))}>
+                    {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                      <option key={m} value={m}>Month {m}</option>
+                    ))}
+                  </select>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="field">
+                  <label>From Date</label>
+                  <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label>To Date</label>
+                  <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+                </div>
+              </>
+            )}
             <div className="field">
               <label>Office Filter</label>
               <select value={officeId} onChange={(e) => setOfficeId(e.target.value)}>
