@@ -378,12 +378,62 @@ def recalculate_attendance_for_period(
                     att_status = "PRESENT"
                     secondary_flags.append(f"RESOLVED_{approved_exc.reason_category}")
                 review_status = "VERIFIED_RESOLVED"
-            elif day_type == "PUBLIC_HOLIDAY":
+            elif day_type == "PUBLIC_HOLIDAY" and cin is None and cout is None:
                 att_status = "PUBLIC_HOLIDAY"
                 review_status = "NOT_REQUIRED"
-            elif day_type == "REST_DAY":
+            elif day_type == "REST_DAY" and cin is None and cout is None:
                 att_status = "REST_DAY"
                 review_status = "NOT_REQUIRED"
+            elif day_type in {"REST_DAY", "PUBLIC_HOLIDAY"} and (cin is not None or cout is not None):
+                # Employees who come to work on Saturday, Sunday, both weekends, or public holidays
+                # have their biometric presence recorded accurately rather than hidden under REST_DAY.
+                duty_tag = "HOLIDAY_DUTY" if day_type == "PUBLIC_HOLIDAY" else "WEEKEND_DUTY"
+                secondary_flags.append(duty_tag)
+                pending_rev = (
+                    "SUPERVISOR_VERIFIED"
+                    if (pending_exc and pending_exc.supervisor_verified_by_id)
+                    else ("EXPLANATION_SUBMITTED" if pending_exc else "PENDING_HR_VERIFICATION")
+                )
+                if not is_overnight and cin == cout:
+                    att_status = "IDENTICAL_TIMESTAMPS"
+                    review_status = pending_rev
+                    anomaly_to_create = {
+                        "anomaly_type": "IDENTICAL_TIMESTAMPS",
+                        "severity": "MEDIUM",
+                        "description": (
+                            f"IDENTICAL TIMESTAMPS – REQUIRES VERIFICATION: Weekend/Holiday punch where First Check In "
+                            f"and Last Check Out are both {cin.strftime('%H:%M')} on {cursor}. Not proof of absenteeism."
+                        ),
+                    }
+                elif cin is None and cout is not None:
+                    att_status = "MISSING_CHECK_IN"
+                    review_status = pending_rev
+                    anomaly_to_create = {
+                        "anomaly_type": "MISSING_CHECK_IN",
+                        "severity": "LOW",
+                        "description": f"Weekend/Holiday check-out ({cout.strftime('%H:%M')}) recorded without check-in on {cursor}.",
+                    }
+                elif cin is not None and cout is None:
+                    att_status = "MISSING_CHECK_OUT"
+                    review_status = pending_rev
+                    anomaly_to_create = {
+                        "anomaly_type": "MISSING_CHECK_OUT",
+                        "severity": "LOW",
+                        "description": f"Weekend/Holiday check-in ({cin.strftime('%H:%M')}) recorded without check-out on {cursor}.",
+                    }
+                elif not is_overnight and cout < cin:
+                    att_status = "INCOMPLETE_RECORD"
+                    review_status = pending_rev
+                    anomaly_to_create = {
+                        "anomaly_type": "IMPOSSIBLE_TIME_SEQUENCE",
+                        "severity": "HIGH",
+                        "description": f"Impossible time sequence on {cursor} ({cin.strftime('%H:%M')} -> {cout.strftime('%H:%M')}).",
+                    }
+                else:
+                    end_day = cursor + timedelta(days=1) if is_overnight else cursor
+                    worked_mins = _minutes_between(cursor, cin, end_day, cout)
+                    att_status = "PRESENT"
+                    review_status = "EXPLANATION_SUBMITTED" if pending_exc else "NOT_REQUIRED"
             elif day_type == "UNSCHEDULED":
                 att_status = "PENDING_HR_VERIFICATION"
                 review_status = "PENDING_HR_VERIFICATION"

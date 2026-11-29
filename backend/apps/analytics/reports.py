@@ -82,7 +82,7 @@ def render_report_excel(report_payload: dict[str, Any]) -> bytes:
     header_font = Font(color="FFFFFF", bold=True, size=10)
     bold_font = Font(bold=True, size=10)
 
-    ws.append(["TANZANIA BROADCASTING CORPORATION (TBC) — UKWELI NA UHAKIKA — TBC-AIHRMS INSTITUTIONAL REPORT"])
+    ws.append(["TANZANIA BROADCASTING CORPORATION (TBC) — TBC-AIHRMS INSTITUTIONAL REPORT"])
     ws["A1"].fill = navy_fill
     ws["A1"].font = white_bold
     ws.row_dimensions[1].height = 28
@@ -164,7 +164,7 @@ def render_report_pdf(report_payload: dict[str, Any]) -> bytes:
 
     meta = report_payload["metadata"]
     header_blocks = [
-        Paragraph("TANZANIA BROADCASTING CORPORATION (TBC) — UKWELI NA UHAKIKA", title_style),
+        Paragraph("TANZANIA BROADCASTING CORPORATION (TBC)", title_style),
         Paragraph(f"<b>{meta['title']}</b> — TBC Attendance Intelligence &amp; HR Monitoring System", sub_style),
         Paragraph(
             f"<b>Reporting Period:</b> {meta['period_label']} &nbsp;&nbsp;|&nbsp;&nbsp; "

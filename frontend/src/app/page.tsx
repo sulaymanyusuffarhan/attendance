@@ -126,7 +126,7 @@ export default function TBCAIHrmsWorkspace() {
         <img
           src="/tbc-logo.png"
           alt="Tanzania Broadcasting Corporation (TBC)"
-          style={{ width: 92, height: "auto", borderRadius: 12, boxShadow: "0 8px 24px rgba(15, 23, 42, 0.18)" }}
+          style={{ width: 92, height: "auto", filter: "drop-shadow(0 6px 16px rgba(15, 23, 42, 0.18))" }}
         />
         <div>Initializing TBC Attendance Intelligence &amp; HR Monitoring System…</div>
       </div>
@@ -158,21 +158,17 @@ export default function TBCAIHrmsWorkspace() {
         <div className="brand-header" style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <img
             src="/tbc-logo.png"
-            alt="TBC — Ukweli na Uhakika"
+            alt="Tanzania Broadcasting Corporation (TBC)"
             style={{
-              width: 54,
+              width: 56,
               height: "auto",
-              borderRadius: 8,
-              background: "#000000",
-              padding: 3,
               flexShrink: 0,
-              boxShadow: "0 4px 10px rgba(0,0,0,0.22)",
+              filter: "drop-shadow(0 3px 8px rgba(0, 0, 0, 0.25))",
             }}
           />
           <div>
-            <div className="brand-badge">TBC • MIKOCHENI &amp; TAZARA</div>
-            <h1 className="brand-title" style={{ marginTop: 4 }}>TBC-AIHRMS</h1>
-            <p className="brand-subtitle">Ukweli na Uhakika • HR Intelligence</p>
+            <h1 className="brand-title" style={{ marginTop: 0 }}>TBC-AIHRMS</h1>
+            <p className="brand-subtitle">Attendance &amp; HR Intelligence</p>
           </div>
         </div>
 

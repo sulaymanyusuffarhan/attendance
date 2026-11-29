@@ -295,7 +295,7 @@ def seed_default_schedules_and_holidays():
         },
         {
             "code": "SCHED_D",
-            "name": "Schedule D: Normal Office Schedule",
+            "name": "Schedule D: Normal Office Schedule (Mon–Fri)",
             "category": "NORMAL_OFFICE",
             "earliest_arrival": time(7, 30),
             "start_time": time(8, 0),
@@ -306,10 +306,49 @@ def seed_default_schedules_and_holidays():
             "is_shift_template": False,
             "description": "Standard Monday–Friday TBC office hours (Earliest 07:30, Reporting 08:00, Departure 17:00).",
         },
+        {
+            "code": "SCHED_E",
+            "name": "Schedule E: Mon–Sat Operational Schedule",
+            "category": "NORMAL_OFFICE",
+            "earliest_arrival": time(7, 30),
+            "start_time": time(8, 0),
+            "end_time": time(17, 0),
+            "grace_minutes": 15,
+            "crosses_midnight": False,
+            "working_days": [0, 1, 2, 3, 4, 5],
+            "is_shift_template": False,
+            "description": "Monday–Saturday working schedule (Sunday rest day).",
+        },
+        {
+            "code": "SCHED_F",
+            "name": "Schedule F: Mon–Fri & Sun Operational Schedule",
+            "category": "NORMAL_OFFICE",
+            "earliest_arrival": time(7, 30),
+            "start_time": time(8, 0),
+            "end_time": time(17, 0),
+            "grace_minutes": 15,
+            "crosses_midnight": False,
+            "working_days": [0, 1, 2, 3, 4, 6],
+            "is_shift_template": False,
+            "description": "Monday–Friday plus Sunday working schedule (Saturday rest day).",
+        },
+        {
+            "code": "SCHED_G",
+            "name": "Schedule G: 7-Day Continuous Schedule (Mon–Sun)",
+            "category": "NORMAL_OFFICE",
+            "earliest_arrival": time(7, 30),
+            "start_time": time(8, 0),
+            "end_time": time(17, 0),
+            "grace_minutes": 15,
+            "crosses_midnight": False,
+            "working_days": [0, 1, 2, 3, 4, 5, 6],
+            "is_shift_template": False,
+            "description": "Full 7-day Monday–Sunday operational schedule (rest days assigned via weekly roster).",
+        },
     ]
     out = {}
     for spec in templates:
-        sched, _ = WorkSchedule.objects.update_or_create(code=spec["code"], defaults=spec)
+        sched, _ = WorkSchedule.objects.get_or_create(code=spec["code"], defaults=spec)
         out[spec["code"]] = sched
 
     holidays_2026 = [

@@ -39,7 +39,9 @@ class ParsedReportResult:
     diagnostic_preview: list[str] = field(default_factory=list)
 
 
-SUSPICIOUS_PDF_TOKENS = (b"/JavaScript", b"/JS", b"/Launch", b"/RichMedia")
+PDF_DANGEROUS_DICT_BYTES_RE = re.compile(rb"/(?:JavaScript|JS|Launch|RichMedia)(?=[\s(<\[/>])")
+PDF_DANGEROUS_DICT_STR_RE = re.compile(r"/(?:JavaScript|JS|Launch|RichMedia)(?=[\s(<\[/>])")
+PDF_STREAM_BLOCK_RE = re.compile(rb"stream(?:\r\n|\n).*?(?:\r\n|\n)?endstream", re.DOTALL)
 
 DATE_TOKEN_REGEX = (
     r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
@@ -194,11 +196,13 @@ def validate_pdf_bytes(pdf_bytes: bytes) -> str:
     if not pdf_bytes.lstrip()[:5].startswith(b"%PDF-"):
         raise MaliciousOrInvalidPDFError("File does not have a valid %PDF- header signature.")
 
-    for token in SUSPICIOUS_PDF_TOKENS:
-        if token in pdf_bytes:
-            raise MaliciousOrInvalidPDFError(
-                f"Security policy violation: PDF contains active executable/script token ({token.decode('ascii', 'ignore')})."
-            )
+    # Inspect non-stream PDF dictionary bytes only (never match random '/JS' bytes inside compressed image/font streams)
+    non_stream_bytes = PDF_STREAM_BLOCK_RE.sub(b" ", pdf_bytes)
+    bad_match = PDF_DANGEROUS_DICT_BYTES_RE.search(non_stream_bytes)
+    if bad_match:
+        raise MaliciousOrInvalidPDFError(
+            f"Security policy violation: PDF contains active executable/script token ({bad_match.group(0).decode('ascii', 'ignore')})."
+        )
 
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -216,7 +220,7 @@ def validate_pdf_bytes(pdf_bytes: bytes) -> str:
                 obj_str = doc.xref_object(xref, compressed=False) or ""
             except Exception:
                 continue
-            if any(flag in obj_str for flag in ("/JavaScript", "/JS", "/Launch")):
+            if PDF_DANGEROUS_DICT_STR_RE.search(obj_str):
                 raise MaliciousOrInvalidPDFError(
                     "Security policy violation: PDF contains embedded script or launch action."
                 )

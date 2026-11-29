@@ -98,21 +98,15 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
             <div style={{ display: "flex", alignItems: "center", gap: "14px", marginBottom: "14px" }}>
               <img
                 src="/tbc-logo.png"
-                alt="Tanzania Broadcasting Corporation (TBC) — Ukweli na Uhakika"
+                alt="Tanzania Broadcasting Corporation (TBC)"
                 style={{
                   width: "84px",
                   height: "auto",
-                  borderRadius: "10px",
-                  boxShadow: "0 6px 18px rgba(0, 0, 0, 0.35)",
-                  background: "#000000",
-                  padding: "4px",
+                  filter: "drop-shadow(0 6px 14px rgba(0, 0, 0, 0.3))",
                 }}
               />
               <div>
                 <span className="brand-badge">TANZANIA BROADCASTING CORPORATION</span>
-                <div style={{ fontSize: "12px", fontWeight: 700, letterSpacing: "0.04em", marginTop: "6px", color: "#fde047" }}>
-                  UKWELI NA UHAKIKA
-                </div>
               </div>
             </div>
             <h1 style={{ fontSize: "23px", margin: "6px 0 8px", lineHeight: 1.25 }}>
@@ -287,7 +281,7 @@ export function ForcePasswordChangeScreen({
           <img
             src="/tbc-logo.png"
             alt="TBC Logo"
-            style={{ width: 52, height: "auto", borderRadius: 8, background: "#000", padding: 3 }}
+            style={{ width: 54, height: "auto", filter: "drop-shadow(0 3px 8px rgba(15, 23, 42, 0.2))" }}
           />
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <KeyRound size={20} color="#0b3d91" />

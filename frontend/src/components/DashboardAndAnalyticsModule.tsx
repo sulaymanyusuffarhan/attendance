@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart,
   Bar,
@@ -16,6 +16,7 @@ import {
 import { Building2, Filter, RefreshCw, Users, Eye } from "lucide-react";
 import { apiFetch, statusChipClass, unwrapList } from "@/lib/api";
 import { UserProfile } from "@/lib/types";
+import { TablePagination, useClientPagination } from "@/components/TablePagination";
 
 interface Props {
   user: UserProfile;
@@ -43,6 +44,7 @@ export function DashboardAndAnalyticsModule({
   const [scheduleId, setScheduleId] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [reviewFilter, setReviewFilter] = useState<string>("");
+  const [employeeSearch, setEmployeeSearch] = useState<string>("");
   const [selectedMetric, setSelectedMetric] = useState<string>("all");
 
   const [offices, setOffices] = useState<any[]>([]);
@@ -121,6 +123,21 @@ export function DashboardAndAnalyticsModule({
     loadAnalytics();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [periodBootstrapped, year, month, officeId, unitId, scheduleId, statusFilter, reviewFilter, selectedMetric]);
+
+  const filteredDrilldownEmployees = useMemo(() => {
+    const raw: any[] = overview?.drilldown_employees || [];
+    const q = employeeSearch.trim().toLowerCase();
+    if (!q) return raw;
+    return raw.filter(
+      (emp) =>
+        String(emp.personnel_no || "").toLowerCase().includes(q) ||
+        String(emp.full_name || "").toLowerCase().includes(q) ||
+        String(emp.unit_name || "").toLowerCase().includes(q) ||
+        String(emp.office_name || "").toLowerCase().includes(q)
+    );
+  }, [overview?.drilldown_employees, employeeSearch]);
+
+  const drilldownPagination = useClientPagination(filteredDrilldownEmployees, 25);
 
   if (!canViewAnalytics) {
     // Self-service personal dashboard for individual employees
@@ -595,14 +612,32 @@ export function DashboardAndAnalyticsModule({
 
       {/* Underlying Employee Records Drill-Down Table */}
       <div className="md-card">
-        <div className="md-card-header">
+        <div className="md-card-header" style={{ flexWrap: "wrap", gap: 12 }}>
           <div>
             <h3 className="md-card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Users size={18} color="#0b3d91" /> Underlying Employee Attendance Records ({selectedMetric.replace("_", " ").toUpperCase()})
             </h3>
             <p className="md-card-subtitle">
-              Showing {overview?.drilldown_employees?.length ?? 0} employees matching current drill-down selection
+              {filteredDrilldownEmployees.length} of {overview?.drilldown_employees?.length ?? 0} employees matching current drill-down selection
             </p>
+          </div>
+          <div style={{ minWidth: 260 }}>
+            <input
+              type="text"
+              placeholder="Search Personnel No., Name, or Unit..."
+              value={employeeSearch}
+              onChange={(e) => {
+                setEmployeeSearch(e.target.value);
+                drilldownPagination.setPage(1);
+              }}
+              style={{
+                width: "100%",
+                padding: "7px 11px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                fontSize: 12.5,
+              }}
+            />
           </div>
         </div>
         <div className="table-wrap">
@@ -624,7 +659,7 @@ export function DashboardAndAnalyticsModule({
               </tr>
             </thead>
             <tbody>
-              {(overview?.drilldown_employees || []).map((emp: any) => (
+              {drilldownPagination.pagedItems.map((emp: any) => (
                 <tr key={emp.employee_id}>
                   <td><code>{emp.personnel_no}</code></td>
                   <td><strong>{emp.full_name}</strong><div style={{ fontSize: 11.5, color: "#64748b" }}>{emp.job_title}</div></td>
@@ -644,7 +679,7 @@ export function DashboardAndAnalyticsModule({
                   </td>
                 </tr>
               ))}
-              {!loading && (overview?.drilldown_employees || []).length === 0 && (
+              {!loading && filteredDrilldownEmployees.length === 0 && (
                 <tr>
                   <td colSpan={12} style={{ textAlign: "center", padding: 24, color: "#64748b" }}>
                     No employee records match the selected filters.
@@ -654,6 +689,14 @@ export function DashboardAndAnalyticsModule({
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalCount={drilldownPagination.totalCount}
+          page={drilldownPagination.page}
+          pageSize={drilldownPagination.pageSize}
+          onPageChange={drilldownPagination.setPage}
+          onPageSizeChange={drilldownPagination.setPageSize}
+          itemLabel="employees"
+        />
       </div>
     </div>
   );
