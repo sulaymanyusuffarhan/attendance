@@ -45,11 +45,16 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
         apiFetch("/api/analytics/reports/catalog/"),
         apiFetch("/api/organization/units/?page_size=250"),
         apiFetch("/api/core/offices/"),
+        apiFetch("/api/biometrics/reports/periods/"),
       ])
-        .then(([catRes, unitRes, offRes]) => {
+        .then(([catRes, unitRes, offRes, periodRes]) => {
           setCatalog(catRes.reports || []);
           setUnits(unwrapList(unitRes));
           setOffices(unwrapList(offRes));
+          if (periodRes?.latest) {
+            setYear(periodRes.latest.year);
+            setMonth(periodRes.latest.month);
+          }
         })
         .catch((e) => setError(e.message));
     } else if (section === "users") {
@@ -135,8 +140,9 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
             <div className="field">
               <label>Year</label>
               <select value={year} onChange={(e) => setYear(Number(e.target.value))}>
-                <option value={2026}>2026</option>
-                <option value={2025}>2025</option>
+                {Array.from({ length: 11 }, (_, idx) => 2030 - idx).map((yr) => (
+                  <option key={yr} value={yr}>{yr}</option>
+                ))}
               </select>
             </div>
             <div className="field">

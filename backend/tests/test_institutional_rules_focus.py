@@ -478,3 +478,101 @@ def test_borderless_split_header_ocr_and_failed_reupload_reprocess(monkeypatch):
     assert r_reproc.status_code == 200
 
 
+@pytest.mark.django_db
+def test_auto_create_employee_profiles_on_biometric_and_csv_import_and_alias_backfill():
+    """
+    Verifies:
+      1. Importing a ZKTeco PDF with new members automatically creates Employee profiles & attendance summaries
+         instead of raising 'has no matching TBC employee profile' (UNMAPPED_EMPLOYEE) anomalies.
+      2. Mapping a ZKTeco DepartmentAlias automatically reassigns imported staff to the mapped TBC unit.
+      3. Importing an Employee CSV/Excel list creates new members and enriches existing auto-created profiles.
+    """
+    import fitz
+    from django.contrib.auth import get_user_model
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.core.management import call_command
+    from rest_framework.test import APIClient
+    from apps.operations.models import AttendanceAnomaly, AttendanceDailySummary
+    from apps.organization.models import DepartmentAlias, Employee, OrganizationalUnit
+
+    call_command("seed_dev_data")
+    UserModel = get_user_model()
+    hr_admin = UserModel.objects.get(username="neema.mwakasege")
+    client = APIClient()
+    client.force_authenticate(user=hr_admin)
+
+    # 1. Upload a ZKTeco PDF for October 2025 containing 2 brand-new TBC staff (900501 and 900502)
+    doc = fitz.open()
+    page = doc.new_page(width=792, height=612)
+    cols_x = [40, 200, 310, 430, 530, 620]
+    for x, h in zip(cols_x, ["Department", "Personnel No.", "First Name", "Date", "First In", "Last Out"]):
+        page.insert_text((x, 70), h, fontsize=10)
+    for idx_r, r in enumerate(
+        [
+            ("DIGITAL MEDIA LAB", "900501", "Asha Mkwawa", "2025-10-06", "07:50", "17:05"),
+            ("ICT", "900502", "Daudi", "2025-10-06", "08:01", "17:12"),
+        ]
+    ):
+        for x, val in zip(cols_x, r):
+            page.insert_text((x, 95 + idx_r * 18), val, fontsize=10)
+    oct_pdf = doc.tobytes()
+    doc.close()
+
+    up_res = client.post(
+        "/api/biometrics/reports/upload/",
+        {"file": SimpleUploadedFile("tbc_oct_2025.pdf", oct_pdf, content_type="application/pdf")},
+        format="multipart",
+    )
+    assert up_res.status_code == 201
+    assert up_res.data["summary"]["auto_created_employees"] == 2
+    assert AttendanceAnomaly.objects.filter(anomaly_type="UNMAPPED_EMPLOYEE").count() == 0
+
+    emp_asha = Employee.objects.get(personnel_no="900501")
+    emp_daudi = Employee.objects.get(personnel_no="900502")
+    assert emp_asha.full_name == "Asha Mkwawa"
+    assert emp_daudi.primary_unit.code == "SEC-ICT"  # Matched existing ICT DepartmentAlias!
+    assert AttendanceDailySummary.objects.filter(employee=emp_asha, attendance_date="2025-10-06").exists()
+
+    # Latest uploaded period automatically reflects October 2025 (2025-10)
+    periods_res = client.get("/api/biometrics/reports/periods/")
+    assert periods_res.status_code == 200
+    assert periods_res.data["latest"]["year"] == 2025
+    assert periods_res.data["latest"]["month"] == 10
+
+    overview_res = client.get("/api/analytics/overview/")
+    assert overview_res.status_code == 200
+    assert overview_res.data["period"] == {"year": 2025, "month": 10}
+    drill_pnos = {d["personnel_no"] for d in overview_res.data["drilldown_employees"]}
+    assert "900501" in drill_pnos and "900502" in drill_pnos
+
+    # 2. Map 'DIGITAL MEDIA LAB' alias -> SEC-ICT and verify Asha moves out of UNIT-ZK-IMPORTED automatically
+    dml_alias = DepartmentAlias.objects.get(source_label="DIGITAL MEDIA LAB")
+    sec_ict = OrganizationalUnit.objects.get(code="SEC-ICT")
+    patch_res = client.patch(
+        f"/api/organization/department-aliases/{dml_alias.id}/",
+        {"organizational_unit": sec_ict.id, "status": "CONFIRMED"},
+        format="json",
+    )
+    assert patch_res.status_code == 200
+    emp_asha.refresh_from_db()
+    assert emp_asha.primary_unit_id == sec_ict.id
+
+    # 3. Import a CSV employee list containing 1 existing auto-created member (900502) + 1 brand-new member (900503)
+    csv_bytes = (
+        "Personnel No,First Name,Surname,Email,Office,Department,Job Title\n"
+        "900502,Daudi,Mwakalobo,daudi.mwakalobo@tbc.go.tz,MIKOCHENI,SEC-ICT,Systems Engineer\n"
+        "900503,Zainab,Kondo,zainab.kondo@tbc.go.tz,TAZARA,Broadcast Innovation Unit,Producer\n"
+    ).encode("utf-8")
+    imp_res = client.post(
+        "/api/organization/employees/import-excel/",
+        {"file": SimpleUploadedFile("roster.csv", csv_bytes, content_type="text/csv")},
+        format="multipart",
+    )
+    assert imp_res.status_code == 201
+    assert imp_res.data["imported_count"] == 1
+    assert imp_res.data["updated_count"] == 1
+    emp_daudi.refresh_from_db()
+    assert emp_daudi.full_name == "Daudi Mwakalobo"
+    assert Employee.objects.filter(personnel_no="900503").exists()
+
+

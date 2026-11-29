@@ -1,8 +1,10 @@
 """
 Organizational Structure, Operational Subdivisions, Employee Management, Excel Import, and Department Alias API views.
 """
+import csv
+import re
 from datetime import datetime
-from io import BytesIO
+from io import BytesIO, StringIO
 
 import openpyxl
 from django.db.models import Count, Q
@@ -409,63 +411,213 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["post"], url_path="import-excel")
     def import_excel(self, request):
-        assert_has_permission(request.user, ["hr.manage_employees"])
+        assert_has_permission(request.user, ["hr.manage_employees", "system.configure"])
         upload = request.FILES.get("file")
         if not upload:
-            return Response({"detail": "Excel file (.xlsx) is required."}, status=400)
-        if not upload.name.lower().endswith(".xlsx"):
-            return Response({"detail": "Only approved .xlsx Excel templates are accepted."}, status=400)
+            return Response({"detail": "Employee Excel (.xlsx) or CSV (.csv) file is required."}, status=400)
+        fname = upload.name.lower()
+        if not (fname.endswith(".xlsx") or fname.endswith(".csv")):
+            return Response({"detail": "Only .xlsx Excel workbooks or .csv files are accepted."}, status=400)
 
-        try:
-            wb = openpyxl.load_workbook(BytesIO(upload.read()), data_only=True)
-            ws = wb.active
-        except Exception:
-            return Response({"detail": "Invalid or corrupted Excel workbook."}, status=400)
+        raw_bytes = upload.read()
+        if fname.endswith(".csv"):
+            try:
+                decoded = raw_bytes.decode("utf-8-sig", errors="replace")
+                rows = [tuple(r) for r in csv.reader(StringIO(decoded))]
+            except Exception:
+                return Response({"detail": "Invalid or unreadable CSV file."}, status=400)
+        else:
+            try:
+                wb = openpyxl.load_workbook(BytesIO(raw_bytes), data_only=True)
+                ws = wb.active
+                rows = list(ws.iter_rows(values_only=True))
+            except Exception:
+                return Response({"detail": "Invalid or corrupted Excel workbook."}, status=400)
 
         from apps.schedules.models import WorkSchedule
+        from .services import resolve_unit_lineage
 
-        rows = list(ws.iter_rows(values_only=True))
         if len(rows) < 2:
-            return Response({"detail": "Workbook contains no employee rows."}, status=400)
+            return Response({"detail": "Imported list contains no employee rows."}, status=400)
+
+        # Support header-based column mapping when recognizable headers exist, falling back to positional columns
+        hdr_norm = [re.sub(r"[^a-z0-9]", "", str(c or "").lower()) for c in rows[0]]
+        col_idx: dict[str, int] = {}
+        for i, h in enumerate(hdr_norm):
+            if h in {"personnelno", "personnelid", "empno", "empid", "employeeid", "employeeno", "id", "pin"}:
+                col_idx.setdefault("personnel_no", i)
+            elif h in {"firstname", "givenname"}:
+                col_idx.setdefault("first_name", i)
+            elif h in {"middlename"}:
+                col_idx.setdefault("middle_name", i)
+            elif h in {"surname", "lastname", "familyname"}:
+                col_idx.setdefault("surname", i)
+            elif h in {"fullname", "name", "employeename"}:
+                col_idx.setdefault("full_name", i)
+            elif "email" in h:
+                col_idx.setdefault("email", i)
+            elif "phone" in h or "mobile" in h:
+                col_idx.setdefault("phone", i)
+            elif "office" in h or "station" in h or "location" in h:
+                col_idx.setdefault("office", i)
+            elif "unit" in h or "dept" in h or "department" in h or "section" in h or "team" in h:
+                col_idx.setdefault("unit", i)
+            elif "title" in h or "designation" in h or "position" in h or "role" in h:
+                col_idx.setdefault("job_title", i)
+            elif "sched" in h or "shift" in h:
+                col_idx.setdefault("schedule", i)
+            elif "effective" in h or "startdate" in h or "hiredate" in h:
+                col_idx.setdefault("effective", i)
+
+        use_positional = "personnel_no" not in col_idx
+
+        def _cell(r_tuple, key: str, pos_fallback: int, default: str = "") -> str:
+            idx_c = pos_fallback if use_positional else col_idx.get(key, -1)
+            if idx_c < 0 or idx_c >= len(r_tuple) or r_tuple[idx_c] is None:
+                return default
+            return str(r_tuple[idx_c]).strip()
+
+        default_office = (
+            Office.objects.filter(code__icontains="MIKOCHENI").first()
+            or Office.objects.filter(is_active=True).order_by("id").first()
+        )
+        hq_root = (
+            OrganizationalUnit.objects.filter(parent__isnull=True).first()
+            or OrganizationalUnit.objects.order_by("id").first()
+        )
 
         created_accounts = []
+        updated_employees = []
         errors = []
-        for idx, row in enumerate(rows[1:], start=2):
-            if not row or not row[0]:
-                continue
-            personnel_no = str(row[0]).strip()
-            first_name = str(row[1] or "").strip()
-            middle_name = str(row[2] or "").strip()
-            surname = str(row[3] or "").strip()
-            email = str(row[4] or "").strip()
-            phone = str(row[5] or "").strip()
-            office_code = str(row[6] or "").strip().upper()
-            unit_code = str(row[7] or "").strip().upper()
-            job_title = str(row[8] or "Officer").strip()
-            sched_code = str(row[9] or "SCHED_D").strip().upper()
-            eff_raw = row[10]
 
-            if Employee.objects.filter(personnel_no=personnel_no).exists():
-                errors.append({"row": idx, "personnel_no": personnel_no, "error": "Personnel number already exists."})
+        for idx, row in enumerate(rows[1:], start=2):
+            if not row or all(c is None or not str(c).strip() for c in row):
                 continue
-            office = Office.objects.filter(code=office_code).first()
-            unit = OrganizationalUnit.objects.filter(code=unit_code).first()
+            personnel_no = _cell(row, "personnel_no", 0)
+            if not personnel_no:
+                continue
+
+            first_name = _cell(row, "first_name", 1)
+            middle_name = _cell(row, "middle_name", 2)
+            surname = _cell(row, "surname", 3)
+            full_name_cell = _cell(row, "full_name", -1)
+            if not first_name and full_name_cell:
+                parts = full_name_cell.split()
+                first_name = parts[0] if parts else "Staff"
+                surname = parts[-1] if len(parts) > 1 else f"PNO-{personnel_no}"
+                middle_name = " ".join(parts[1:-1]) if len(parts) > 2 else ""
+            if not first_name:
+                first_name = "Staff"
+            if not surname:
+                surname = f"PNO-{personnel_no}"
+
+            email = _cell(row, "email", 4)
+            phone = _cell(row, "phone", 5)
+            office_raw = _cell(row, "office", 6)
+            unit_raw = _cell(row, "unit", 7)
+            job_title = _cell(row, "job_title", 8, "Officer") or "Officer"
+            sched_code = _cell(row, "schedule", 9, "SCHED_D").upper() or "SCHED_D"
+            eff_idx = 10 if use_positional else col_idx.get("effective", -1)
+            eff_raw = row[eff_idx] if (0 <= eff_idx < len(row)) else None
+
+            office = None
+            if office_raw:
+                office = (
+                    Office.objects.filter(code__iexact=office_raw).first()
+                    or Office.objects.filter(name__icontains=office_raw).first()
+                )
+            if office is None:
+                office = default_office
+
+            unit = None
+            if unit_raw:
+                unit = (
+                    OrganizationalUnit.objects.filter(code__iexact=unit_raw).first()
+                    or OrganizationalUnit.objects.filter(name__iexact=unit_raw).first()
+                )
+                if unit is None:
+                    alias_match = DepartmentAlias.objects.filter(
+                        source_label__iexact=unit_raw, organizational_unit__isnull=False
+                    ).select_related("organizational_unit").first()
+                    if alias_match:
+                        unit = alias_match.organizational_unit
+                if unit is None:
+                    # Auto-create operational unit under TBC HQ so new departments in imported rosters never fail
+                    slug = re.sub(r"[^A-Z0-9]+", "-", unit_raw.upper()).strip("-")[:20] or "DEPT"
+                    cand_code = f"UNIT-{slug}"
+                    suffix = 2
+                    while OrganizationalUnit.objects.filter(code=cand_code).exists():
+                        cand_code = f"UNIT-{slug[:17]}-{suffix}"
+                        suffix += 1
+                    unit = OrganizationalUnit.objects.create(
+                        code=cand_code,
+                        name=unit_raw,
+                        unit_type="SECTION",
+                        parent=hq_root,
+                        is_official_organogram=False,
+                        is_archived=False,
+                    )
+                    DepartmentAlias.objects.update_or_create(
+                        source_label=unit_raw.upper(),
+                        defaults={"organizational_unit": unit, "status": "CONFIRMED", "confirmed_by": request.user},
+                    )
+            if unit is None:
+                unit = hq_root
+
             if not office or not unit:
                 errors.append(
                     {
                         "row": idx,
                         "personnel_no": personnel_no,
-                        "error": f"Unknown Office_Code '{office_code}' or Unit_Code '{unit_code}'.",
+                        "error": f"Could not resolve Office '{office_raw}' or Unit '{unit_raw}'.",
                     }
                 )
                 continue
-            schedule = WorkSchedule.objects.filter(code=sched_code).first()
+
+            schedule = (
+                WorkSchedule.objects.filter(code__iexact=sched_code).first()
+                or WorkSchedule.objects.filter(code="SCHED_D").first()
+            )
             eff_date = timezone.localdate()
             if eff_raw:
                 try:
-                    eff_date = eff_raw.date() if hasattr(eff_raw, "date") else datetime.strptime(str(eff_raw)[:10], "%Y-%m-%d").date()
+                    eff_date = (
+                        eff_raw.date()
+                        if hasattr(eff_raw, "date")
+                        else datetime.strptime(str(eff_raw)[:10], "%Y-%m-%d").date()
+                    )
                 except Exception:
                     pass
+
+            existing_emp = Employee.objects.filter(personnel_no=personnel_no).select_related("user").first()
+            if existing_emp:
+                directorate, section, subsection = resolve_unit_lineage(unit)
+                existing_emp.first_name = first_name
+                existing_emp.middle_name = middle_name
+                existing_emp.surname = surname
+                existing_emp.full_name = " ".join(p for p in [first_name, middle_name, surname] if p)
+                if email:
+                    existing_emp.official_email = email
+                if phone:
+                    existing_emp.phone_number = phone
+                existing_emp.office = office
+                existing_emp.primary_unit = unit
+                existing_emp.directorate = directorate
+                existing_emp.section = section
+                existing_emp.subsection = subsection
+                existing_emp.job_title = job_title
+                if schedule:
+                    existing_emp.default_schedule = schedule
+                existing_emp.save()
+                if existing_emp.user:
+                    existing_emp.user.full_name = existing_emp.full_name
+                    if email:
+                        existing_emp.user.email = email
+                    existing_emp.user.save(update_fields=["full_name", "email"])
+                updated_employees.append(
+                    {"personnel_no": existing_emp.personnel_no, "full_name": existing_emp.full_name}
+                )
+                continue
 
             emp, temp_pwd = create_employee_and_account(
                 personnel_no=personnel_no,
@@ -495,15 +647,78 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             action="EMPLOYEES_IMPORTED_EXCEL",
             module="EMPLOYEES",
             request=request,
-            after_state={"imported_count": len(created_accounts), "error_count": len(errors)},
+            after_state={
+                "imported_count": len(created_accounts),
+                "updated_count": len(updated_employees),
+                "error_count": len(errors),
+            },
         )
         return Response(
             {
                 "imported_count": len(created_accounts),
+                "updated_count": len(updated_employees),
                 "provisioned_accounts": created_accounts,
+                "updated_employees": updated_employees,
                 "errors": errors,
             },
-            status=status.HTTP_201_CREATED if created_accounts else status.HTTP_200_OK,
+            status=status.HTTP_201_CREATED if (created_accounts or updated_employees) else status.HTTP_200_OK,
+        )
+
+
+def _apply_alias_backfill(alias: DepartmentAlias) -> None:
+    """
+    When a ZKTeco DepartmentAlias is linked to an OrganizationalUnit, immediately update
+    extracted biometric rows, reassign any auto-imported staff still in UNIT-ZK-IMPORTED
+    from that ZKTeco department, update their daily summaries, and resolve UNKNOWN_DEPARTMENT anomalies.
+    """
+    if not alias.organizational_unit_id or alias.status not in {"CONFIRMED", "PROPOSED"}:
+        return
+
+    from apps.biometrics.models import ExtractedAttendanceRecord
+    from apps.operations.models import AttendanceAnomaly, AttendanceDailySummary
+    from .services import resolve_unit_lineage
+
+    target_unit = alias.organizational_unit
+    src_label = alias.source_label.strip().upper()
+
+    ExtractedAttendanceRecord.objects.filter(source_department__iexact=src_label).update(
+        resolved_unit=target_unit
+    )
+
+    emp_ids = list(
+        ExtractedAttendanceRecord.objects.filter(
+            source_department__iexact=src_label,
+            matched_employee__isnull=False,
+            matched_employee__primary_unit__code="UNIT-ZK-IMPORTED",
+        )
+        .values_list("matched_employee_id", flat=True)
+        .distinct()
+    )
+    if emp_ids:
+        directorate, section, subsection = resolve_unit_lineage(target_unit)
+        Employee.objects.filter(id__in=emp_ids).update(
+            primary_unit=target_unit,
+            directorate=directorate,
+            section=section,
+            subsection=subsection,
+        )
+        EmployeeAssignment.objects.filter(
+            employee_id__in=emp_ids,
+            organizational_unit__code="UNIT-ZK-IMPORTED",
+        ).update(organizational_unit=target_unit)
+        AttendanceDailySummary.objects.filter(
+            employee_id__in=emp_ids,
+            organizational_unit__code="UNIT-ZK-IMPORTED",
+        ).update(organizational_unit=target_unit)
+
+    if alias.status == "CONFIRMED":
+        AttendanceAnomaly.objects.filter(
+            anomaly_type="UNKNOWN_DEPARTMENT",
+            description__icontains=f"'{src_label}'",
+        ).exclude(status="RESOLVED").update(
+            status="RESOLVED",
+            hr_resolution_notes=f"Mapped ZKTeco department '{src_label}' to {target_unit.name}.",
+            resolved_at=timezone.now(),
         )
 
 
@@ -532,6 +747,7 @@ class DepartmentAliasViewSet(viewsets.ModelViewSet):
                 }
             ]
         )
+        _apply_alias_backfill(alias)
         record_audit(
             actor=self.request.user,
             action="DEPARTMENT_ALIAS_CREATED",
@@ -550,8 +766,11 @@ class DepartmentAliasViewSet(viewsets.ModelViewSet):
         inst: DepartmentAlias = serializer.instance
         new_status = serializer.validated_data.get("status", inst.status)
         if new_status == "CONFIRMED":
-            # Only HR/System Admins confirm official organizational mappings
-            assert_has_permission(self.request.user, ["org.manage_official_structure", "hr.manage_employees"])
+            # HR/System Admins confirm official organizational mappings
+            assert_has_permission(
+                self.request.user,
+                ["org.manage_official_structure", "hr.manage_employees", "system.configure"],
+            )
         history = list(inst.mapping_history or [])
         target_unit = serializer.validated_data.get("organizational_unit", inst.organizational_unit)
         history.append(
@@ -569,6 +788,7 @@ class DepartmentAliasViewSet(viewsets.ModelViewSet):
             extra["confirmed_by"] = self.request.user
             extra["confirmed_at"] = timezone.now()
         alias = serializer.save(**extra)
+        _apply_alias_backfill(alias)
         record_audit(
             actor=self.request.user,
             action="DEPARTMENT_ALIAS_UPDATED",

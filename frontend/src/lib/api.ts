@@ -37,6 +37,41 @@ export class ApiError extends Error {
   }
 }
 
+let refreshInFlight: Promise<string | null> | null = null;
+
+async function trySilentTokenRefresh(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  const { refresh } = getStoredTokens();
+  if (!refresh) return null;
+  if (refreshInFlight) return refreshInFlight;
+
+  refreshInFlight = (async () => {
+    try {
+      const res = await fetch("/api/auth/refresh/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh }),
+      });
+      if (!res.ok) {
+        clearTokens();
+        return null;
+      }
+      const data = await res.json();
+      if (data?.access) {
+        storeTokens(data.access, data.refresh || refresh);
+        return data.access as string;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
+}
+
 export async function apiFetch<T = any>(
   path: string,
   options: RequestInit = {}
@@ -51,10 +86,21 @@ export async function apiFetch<T = any>(
   }
 
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  const res = await fetch(normalizedPath, {
+  let res = await fetch(normalizedPath, {
     ...options,
     headers,
   });
+
+  if (res.status === 401 && !normalizedPath.startsWith("/api/auth/login") && !normalizedPath.startsWith("/api/auth/refresh")) {
+    const newAccess = await trySilentTokenRefresh();
+    if (newAccess) {
+      headers.set("Authorization", `Bearer ${newAccess}`);
+      res = await fetch(normalizedPath, {
+        ...options,
+        headers,
+      });
+    }
+  }
 
   if (!res.ok) {
     let payload: any = null;

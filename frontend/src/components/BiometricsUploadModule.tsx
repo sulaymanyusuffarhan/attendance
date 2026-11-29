@@ -1,15 +1,16 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Upload, RefreshCw, CheckCircle2, FileText, Download, Link2 } from "lucide-react";
+import { Upload, RefreshCw, CheckCircle2, FileText, Download, Link2, Users, LayoutDashboard } from "lucide-react";
 import { apiDownloadFile, apiFetch, statusChipClass, unwrapList } from "@/lib/api";
-import { UserProfile } from "@/lib/types";
+import { NavSectionId, UserProfile } from "@/lib/types";
 
 interface Props {
   user: UserProfile;
+  onNavigateSection?: (section: NavSectionId) => void;
 }
 
-export function BiometricsUploadModule({ user }: Props) {
+export function BiometricsUploadModule({ user, onNavigateSection }: Props) {
   const canUpload =
     user.permissions.includes("biometrics.upload_report") ||
     user.permissions.includes("org.manage_official_structure") ||
@@ -30,6 +31,9 @@ export function BiometricsUploadModule({ user }: Props) {
   const [units, setUnits] = useState<any[]>([]);
   const [selectedReport, setSelectedReport] = useState<any | null>(null);
   const [extractedRows, setExtractedRows] = useState<any[]>([]);
+  const [totalExtractedCount, setTotalExtractedCount] = useState<number>(0);
+  const [rowPage, setRowPage] = useState<number>(1);
+  const [rowSearch, setRowSearch] = useState<string>("");
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -60,13 +64,24 @@ export function BiometricsUploadModule({ user }: Props) {
     }
   }
 
-  async function inspectReport(rep: any) {
+  async function inspectReport(rep: any, page = 1, searchVal = rowSearch) {
     setSelectedReport(rep);
+    setRowPage(page);
     try {
-      const rows = await apiFetch(`/api/biometrics/extracted-records/?report=${rep.id}&page_size=100`);
+      const params = new URLSearchParams({
+        report: String(rep.id),
+        page: String(page),
+        page_size: "100",
+      });
+      if (searchVal.trim()) {
+        params.set("search", searchVal.trim());
+      }
+      const rows = await apiFetch(`/api/biometrics/extracted-records/?${params.toString()}`);
       setExtractedRows(unwrapList(rows));
+      setTotalExtractedCount(typeof rows?.count === "number" ? rows.count : unwrapList(rows).length);
     } catch {
       setExtractedRows([]);
+      setTotalExtractedCount(0);
     }
   }
 
@@ -114,7 +129,7 @@ export function BiometricsUploadModule({ user }: Props) {
         );
       } else {
         setMessage(
-          `Uploaded & processed '${completed.original_filename}' (${completed.summary?.rows_extracted ?? 0} rows extracted — status: ${completed.status}).`
+          `Uploaded & processed '${completed.original_filename}': ${completed.summary?.rows_extracted ?? 0} rows extracted, ${completed.summary?.matched_employees ?? 0} staff matched (${completed.summary?.auto_created_employees ?? 0} new employee profiles auto-created).`
         );
         setSelectedFile(null);
       }
@@ -135,7 +150,7 @@ export function BiometricsUploadModule({ user }: Props) {
       });
       const completed = await waitForReportCompletion(updated);
       await loadAll();
-      await inspectReport(completed);
+      await inspectReport(completed, 1, rowSearch);
       if (completed.status === "FAILED") {
         setError(
           completed.summary?.error ||
@@ -143,7 +158,7 @@ export function BiometricsUploadModule({ user }: Props) {
         );
       } else {
         setMessage(
-          `Reprocessed '${completed.original_filename}' (${completed.summary?.rows_extracted ?? 0} rows extracted — status: ${completed.status}).`
+          `Reprocessed '${completed.original_filename}': ${completed.summary?.rows_extracted ?? 0} rows extracted, ${completed.summary?.matched_employees ?? 0} staff matched (${completed.summary?.auto_created_employees ?? 0} new employee profiles auto-created).`
         );
       }
     } catch (err: any) {
@@ -270,8 +285,8 @@ export function BiometricsUploadModule({ user }: Props) {
                 <th>Status</th>
                 <th>Rows Extracted</th>
                 <th>Matched Staff</th>
-                <th>Unmapped Personnel / Dept</th>
-                <th>SHA-256</th>
+                <th>Auto-Created Profiles</th>
+                <th>Unmapped Dept Labels</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -287,11 +302,15 @@ export function BiometricsUploadModule({ user }: Props) {
                   <td>{r.summary?.rows_extracted ?? 0}</td>
                   <td>{r.summary?.matched_employees ?? 0}</td>
                   <td>
-                    {(r.summary?.unmapped_personnel?.length || 0)} pno / {(r.summary?.unmapped_departments?.length || 0)} dept
+                    <span className="chip chip-info">
+                      +{r.summary?.auto_created_employees ?? 0} profiles
+                    </span>
                   </td>
-                  <td><code title={r.sha256_hash}>{r.sha256_hash?.slice(0, 12)}…</code></td>
+                  <td>
+                    {(r.summary?.unmapped_departments?.length || 0)} dept
+                  </td>
                   <td style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button className="btn btn-outlined btn-sm" onClick={() => inspectReport(r)}>
+                    <button className="btn btn-outlined btn-sm" onClick={() => inspectReport(r, 1, rowSearch)}>
                       <FileText size={12} /> Inspect
                     </button>
                     {canManageImports && (
@@ -320,16 +339,70 @@ export function BiometricsUploadModule({ user }: Props) {
       {/* Selected Report Raw Extracted Rows Inspector */}
       {selectedReport && (
         <div className="md-card" style={{ marginBottom: 20 }}>
-          <div className="md-card-header">
+          <div className="md-card-header" style={{ flexWrap: "wrap", gap: 12 }}>
             <div>
               <h3 className="md-card-title">
-                Extracted Raw Biometric Rows — {selectedReport.original_filename}
+                Extracted Raw Biometric Rows — {selectedReport.original_filename} ({totalExtractedCount} rows)
               </h3>
               <p className="md-card-subtitle">
-                Extraction method: <code>{selectedReport.summary?.extraction_method || "AUTO"}</code> • Raw ZKTeco source fields preserved verbatim
+                Period: <strong>{selectedReport.reporting_period_start || "--"} → {selectedReport.reporting_period_end || "--"}</strong> • Extraction: <code>{selectedReport.summary?.extraction_method || "AUTO"}</code> • New staff profiles are automatically created and added to Employee Management
               </p>
             </div>
+            {onNavigateSection && (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-tonal btn-sm"
+                  onClick={() => onNavigateSection("employees")}
+                >
+                  <Users size={13} /> View in Employee Directory
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => onNavigateSection("dashboard")}
+                >
+                  <LayoutDashboard size={13} /> Open Attendance Dashboard
+                </button>
+              </div>
+            )}
           </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10, marginBottom: 12 }}>
+            <input
+              type="text"
+              placeholder="Search extracted rows by Personnel No., Name, or ZKTeco Department..."
+              value={rowSearch}
+              onChange={(e) => {
+                const v = e.target.value;
+                setRowSearch(v);
+                inspectReport(selectedReport, 1, v);
+              }}
+              style={{ padding: "7px 12px", borderRadius: 8, border: "1px solid #cbd5e1", minWidth: 320, flex: 1 }}
+            />
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "#475569" }}>
+              <span>
+                Page {rowPage} of {Math.max(1, Math.ceil(totalExtractedCount / 100))}
+              </span>
+              <button
+                type="button"
+                className="btn btn-outlined btn-sm"
+                disabled={rowPage <= 1}
+                onClick={() => inspectReport(selectedReport, rowPage - 1, rowSearch)}
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                className="btn btn-outlined btn-sm"
+                disabled={rowPage * 100 >= totalExtractedCount}
+                onClick={() => inspectReport(selectedReport, rowPage + 1, rowSearch)}
+              >
+                Next
+              </button>
+            </div>
+          </div>
+
           {selectedReport.status === "FAILED" && selectedReport.summary?.error && (
             <div className="alert-error" style={{ marginBottom: 12 }}>
               <strong>Extraction Diagnostic:</strong> {selectedReport.summary.error}
