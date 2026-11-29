@@ -1,10 +1,14 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { UserPlus, ArrowRightLeft, Download, Upload, Eye, History, X } from "lucide-react";
-import { apiDownloadFile, apiFetch, statusChipClass, unwrapList } from "@/lib/api";
+import { UserPlus, ArrowRightLeft, Download, Upload, Eye, History } from "lucide-react";
+import { apiDownloadFile, apiFetch, unwrapList } from "@/lib/api";
 import { EmployeeRecord, UserProfile } from "@/lib/types";
 import { TablePagination } from "@/components/TablePagination";
+import {
+  EmployeePerformanceProfileCard,
+  ProfileRangeQuery,
+} from "@/components/EmployeePerformanceProfileCard";
 
 interface Props {
   user: UserProfile;
@@ -34,8 +38,14 @@ export function EmployeesAndProfileModule({
   const [unitFilter, setUnitFilter] = useState("");
 
   const [profileData, setProfileData] = useState<any | null>(null);
-  const [profileYear, setProfileYear] = useState(2026);
-  const [profileMonth, setProfileMonth] = useState(11);
+  const [availablePeriods, setAvailablePeriods] = useState<any[]>([]);
+  const [profileRange, setProfileRange] = useState<ProfileRangeQuery>({
+    mode: "month",
+    year: 2026,
+    month: 11,
+    startDate: "2026-11-01",
+    endDate: "2026-11-30",
+  });
   const [assignmentHistory, setAssignmentHistory] = useState<any[] | null>(null);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -78,9 +88,21 @@ export function EmployeesAndProfileModule({
       setOffices(unwrapList(offRes));
       setUnits(unwrapList(unitRes));
       setSchedules(unwrapList(schedRes));
+      if (periodRes?.periods) {
+        setAvailablePeriods(periodRes.periods);
+      }
       if (periodRes?.latest) {
-        setProfileYear(periodRes.latest.year);
-        setProfileMonth(periodRes.latest.month);
+        const y = periodRes.latest.year;
+        const m = periodRes.latest.month;
+        const lastDay = new Date(y, m, 0).getDate();
+        const mm = String(m).padStart(2, "0");
+        setProfileRange({
+          mode: "month",
+          year: y,
+          month: m,
+          startDate: `${y}-${mm}-01`,
+          endDate: `${y}-${mm}-${String(lastDay).padStart(2, "0")}`,
+        });
       }
     } catch {
       // Handled by loadDirectory if primary connection fails
@@ -115,10 +137,14 @@ export function EmployeesAndProfileModule({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pageSize, search, officeFilter, unitFilter]);
 
-  async function loadEmployeeProfile(empId: number, yr = profileYear, mo = profileMonth) {
+  async function loadEmployeeProfile(empId: number, rq: ProfileRangeQuery = profileRange) {
     setError(null);
     try {
-      const data = await apiFetch(`/api/operations/employee-profile/${empId}/?year=${yr}&month=${mo}`);
+      const qs =
+        rq.mode === "range" && rq.startDate && rq.endDate
+          ? `start_date=${encodeURIComponent(rq.startDate)}&end_date=${encodeURIComponent(rq.endDate)}`
+          : `year=${rq.year}&month=${rq.month}`;
+      const data = await apiFetch(`/api/operations/employee-profile/${empId}/?${qs}`);
       setProfileData(data);
     } catch (err: any) {
       setError(err?.message || "Unable to open employee attendance profile.");
@@ -127,7 +153,7 @@ export function EmployeesAndProfileModule({
 
   useEffect(() => {
     if (focusedEmployeeId) {
-      loadEmployeeProfile(focusedEmployeeId);
+      loadEmployeeProfile(focusedEmployeeId, profileRange);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedEmployeeId]);
@@ -229,105 +255,25 @@ export function EmployeesAndProfileModule({
 
       {/* Employee Attendance Profile View (when selected) */}
       {profileData && (
-        <div className="md-card" style={{ marginBottom: 22, borderTop: "4px solid #0b3d91" }}>
-          <div className="md-card-header">
-            <div>
-              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <span className="chip chip-info">Personnel No: {profileData.employee.personnel_no}</span>
-                <span className="chip chip-neutral">{profileData.employee.office_name}</span>
-                <span className="chip chip-success">{profileData.employee.default_schedule_name || "Unassigned"}</span>
-              </div>
-              <h2 style={{ margin: "6px 0 2px", fontSize: 20 }}>{profileData.employee.full_name}</h2>
-              <p className="md-card-subtitle">
-                {profileData.employee.job_title} • {profileData.employee.primary_unit_name} • Username: <code>{profileData.employee.username}</code>
-              </p>
-            </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <select
-                value={profileYear}
-                onChange={(e) => {
-                  const y = Number(e.target.value);
-                  setProfileYear(y);
-                  loadEmployeeProfile(profileData.employee.id, y, profileMonth);
-                }}
-                style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #cbd5e1" }}
-              >
-                {Array.from({ length: 11 }, (_, idx) => 2030 - idx).map((yr) => (
-                  <option key={yr} value={yr}>{yr}</option>
-                ))}
-              </select>
-              <select
-                value={profileMonth}
-                onChange={(e) => {
-                  const m = Number(e.target.value);
-                  setProfileMonth(m);
-                  loadEmployeeProfile(profileData.employee.id, profileYear, m);
-                }}
-                style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #cbd5e1" }}
-              >
-                {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                  <option key={m} value={m}>Month {m}</option>
-                ))}
-              </select>
-              <button
-                className="btn btn-outlined btn-sm"
-                onClick={() => {
-                  setProfileData(null);
-                  onClearFocusedEmployee();
-                }}
-              >
-                <X size={14} /> Close Profile
-              </button>
-            </div>
-          </div>
-
-          <div className="table-wrap" style={{ maxHeight: 380, overflowY: "auto" }}>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Date</th>
-                  <th>Assigned Schedule</th>
-                  <th>First Check In</th>
-                  <th>Last Check Out</th>
-                  <th>Calculated Status</th>
-                  <th>Biometric Quality</th>
-                  <th>Review Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(profileData.daily_records || []).map((d: any) => (
-                  <tr key={d.id}>
-                    <td>{d.attendance_date}</td>
-                    <td>
-                      {d.schedule_name || "--"}
-                      {d.paired_next_day_checkout && (
-                        <span className="chip chip-info" style={{ marginLeft: 6 }}>Overnight Paired</span>
-                      )}
-                    </td>
-                    <td>{d.first_check_in ? d.first_check_in.slice(0, 5) : "--"}</td>
-                    <td>{d.last_check_out ? d.last_check_out.slice(0, 5) : "--"}</td>
-                    <td><span className={statusChipClass(d.attendance_status)}>{d.attendance_status}</span></td>
-                    <td><span className={statusChipClass(d.biometric_quality)}>{d.biometric_quality}</span></td>
-                    <td><span className={statusChipClass(d.hr_review_status)}>{d.hr_review_status}</span></td>
-                  </tr>
-                ))}
-                {(profileData.daily_records || []).length === 0 && (
-                  <tr>
-                    <td colSpan={7} style={{ textAlign: "center", padding: 18, color: "#64748b" }}>
-                      No daily attendance records evaluated for {profileYear}-{String(profileMonth).padStart(2, "0")}.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <EmployeePerformanceProfileCard
+          profileData={profileData}
+          availablePeriods={availablePeriods}
+          rangeQuery={profileRange}
+          onChangeRange={(nextRange) => {
+            setProfileRange(nextRange);
+            loadEmployeeProfile(profileData.employee.id, nextRange);
+          }}
+          onClose={() => {
+            setProfileData(null);
+            onClearFocusedEmployee();
+          }}
+        />
       )}
 
       {/* Search, Filter & Actions Bar */}
       <div className="md-card" style={{ marginBottom: 18 }}>
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 12, marginBottom: 14 }}>
-          <h3 className="md-card-title">Authorized Employee Directory ({employees.length})</h3>
+          <h3 className="md-card-title">Authorized Employee Directory ({totalEmployees})</h3>
           {canManageEmployees && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
               <button

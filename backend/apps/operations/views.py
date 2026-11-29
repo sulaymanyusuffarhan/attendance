@@ -2,7 +2,7 @@
 Official Duty & Field Assignments, Leave Management, Self-Service Exception Requests,
 Multi-Level Approvals, Employee Attendance Profile, Anomalies, and HR Review Centre API views.
 """
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from django.db.models import Count, Q
 from django.utils import timezone
@@ -1026,14 +1026,35 @@ class EmployeeAttendanceProfileView(APIView):
         if not emp:
             return Response({"detail": "Employee not found."}, status=404)
 
-        year = int(request.query_params.get("year") or timezone.localdate().year)
-        month = int(request.query_params.get("month") or timezone.localdate().month)
+        from apps.analytics.performance import (
+            aggregate_employee_daily_stats,
+            compute_performance_metrics,
+            resolve_date_window,
+        )
+        from apps.biometrics.models import UploadedReport
 
-        daily_qs = AttendanceDailySummary.objects.filter(
-            employee=emp,
-            attendance_date__year=year,
-            attendance_date__month=month,
-        ).select_related("assigned_schedule", "office", "organizational_unit").order_by("attendance_date")
+        latest_rep = (
+            UploadedReport.objects.filter(reporting_period_start__isnull=False)
+            .exclude(status__in=["FAILED", "QUEUED", "PROCESSING"])
+            .order_by("-created_at")
+            .first()
+        )
+        def_yr = latest_rep.reporting_period_start.year if latest_rep else timezone.localdate().year
+        def_mo = latest_rep.reporting_period_start.month if latest_rep else timezone.localdate().month
+
+        start_dt, end_dt, year, month, date_range_meta = resolve_date_window(
+            request.query_params, default_year=def_yr, default_month=def_mo
+        )
+
+        daily_qs = (
+            AttendanceDailySummary.objects.filter(
+                employee=emp,
+                attendance_date__gte=start_dt,
+                attendance_date__lte=end_dt,
+            )
+            .select_related("assigned_schedule", "office", "organizational_unit")
+            .order_by("attendance_date")
+        )
 
         status_breakdown = {
             row["attendance_status"]: row["cnt"]
@@ -1048,36 +1069,93 @@ class EmployeeAttendanceProfileView(APIView):
             for row in daily_qs.values("hr_review_status").annotate(cnt=Count("id"))
         }
 
+        emp_stats_map = aggregate_employee_daily_stats(daily_qs)
+        performance_summary = compute_performance_metrics(emp_stats_map.get(emp.id))
+
+        daily_list = list(daily_qs)
+        daily_timeline = []
+        weekly_buckets: dict[str, dict] = {}
+        for d in daily_list:
+            att_dt = d.attendance_date
+            w_hours = round((d.worked_minutes or 0) / 60.0, 2)
+            daily_timeline.append(
+                {
+                    "date": att_dt.isoformat(),
+                    "worked_hours": w_hours,
+                    "late_minutes": d.late_minutes or 0,
+                    "attendance_status": d.attendance_status,
+                    "biometric_quality": d.biometric_quality,
+                    "check_in": d.first_check_in.strftime("%H:%M") if d.first_check_in else None,
+                    "check_out": d.last_check_out.strftime("%H:%M") if d.last_check_out else None,
+                }
+            )
+            monday_dt = att_dt - timedelta(days=att_dt.weekday())
+            wk_key = monday_dt.isoformat()
+            wb = weekly_buckets.setdefault(
+                wk_key,
+                {
+                    "week_start": wk_key,
+                    "on_time": 0,
+                    "late": 0,
+                    "duty_or_leave": 0,
+                    "incomplete_or_missing": 0,
+                    "worked_hours": 0.0,
+                },
+            )
+            wb["worked_hours"] = round(wb["worked_hours"] + w_hours, 2)
+            if d.attendance_status in {"ON_TIME", "PRESENT"}:
+                wb["on_time"] += 1
+            elif d.attendance_status in {"LATE", "LATE_AND_EARLY", "EARLY_DEPARTURE"}:
+                wb["late"] += 1
+            elif d.attendance_status in {"OFFICIAL_DUTY", "APPROVED_LEAVE", "APPROVED_PERMISSION"}:
+                wb["duty_or_leave"] += 1
+            elif d.attendance_status not in {"REST_DAY", "PUBLIC_HOLIDAY"}:
+                wb["incomplete_or_missing"] += 1
+
+        status_chart = [
+            {"status": k, "label": k.replace("_", " "), "count": v}
+            for k, v in sorted(status_breakdown.items(), key=lambda kv: -kv[1])
+        ]
+
         shifts = emp.weekly_shift_assignments.filter(
-            shift_date__year=year,
-            shift_date__month=month,
+            shift_date__gte=start_dt,
+            shift_date__lte=end_dt,
         ).select_related("schedule")
 
         duties = emp.official_duties.filter(
-            Q(start_date__year=year) | Q(end_date__year=year)
-        ).order_by("-start_date")[:20]
+            start_date__lte=end_dt,
+            end_date__gte=start_dt,
+        ).order_by("-start_date")[:50]
 
         leaves = emp.leave_records.filter(
-            Q(start_date__year=year) | Q(end_date__year=year)
-        ).order_by("-start_date")[:20]
+            start_date__lte=end_dt,
+            end_date__gte=start_dt,
+        ).order_by("-start_date")[:50]
 
-        exceptions = emp.exception_requests.order_by("-created_at")[:20]
+        exceptions = emp.exception_requests.order_by("-created_at")[:30]
         anomalies = emp.attendance_anomalies.filter(
-            anomaly_date__year=year,
-            anomaly_date__month=month,
+            anomaly_date__gte=start_dt,
+            anomaly_date__lte=end_dt,
         ).order_by("-anomaly_date")
 
         return Response(
             {
                 "employee": EmployeeSerializer(emp).data,
                 "period": {"year": year, "month": month},
+                "date_range": date_range_meta,
+                "performance_summary": performance_summary,
+                "visualizations": {
+                    "status_chart": status_chart,
+                    "daily_timeline": daily_timeline,
+                    "weekly_breakdown": list(weekly_buckets.values()),
+                },
                 "monthly_summary": {
-                    "total_evaluated_days": daily_qs.count(),
+                    "total_evaluated_days": len(daily_list),
                     "status_breakdown": status_breakdown,
                     "biometric_quality_breakdown": quality_breakdown,
                     "hr_review_breakdown": review_breakdown,
                 },
-                "daily_records": AttendanceDailySummarySerializer(daily_qs, many=True).data,
+                "daily_records": AttendanceDailySummarySerializer(daily_list, many=True).data,
                 "weekly_shifts": WeeklyShiftAssignmentSerializer(shifts, many=True).data,
                 "official_duties": OfficialDutyAssignmentSerializer(duties, many=True).data,
                 "leave_records": LeaveRecordSerializer(leaves, many=True).data,

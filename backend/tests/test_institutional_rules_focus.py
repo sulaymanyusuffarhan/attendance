@@ -729,4 +729,110 @@ def test_pdf_binary_js_stream_weekend_attendance_pagination_and_branding():
     assert "UHAKIKA" not in header_text.upper()
 
 
+@pytest.mark.django_db
+def test_flexible_date_ranges_visualizations_and_employee_department_performance_rankings():
+    """
+    Verifies:
+      1. Individual employee profile supports arbitrary cross-month date ranges (start_date -> end_date)
+         and returns performance_summary + visualizations (daily_timeline, weekly_breakdown, status_chart).
+      2. Overall analytics overview supports custom date ranges and orders drilldown_employees descending
+         from best-performing employee to lowest, with explicit best_performing & underperforming lists.
+      3. Department / Section performance rankings order units descending from best-performing department
+         to underperforming departments requiring attention.
+    """
+    import fitz
+    from django.contrib.auth import get_user_model
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.core.management import call_command
+    from rest_framework.test import APIClient
+    from apps.organization.models import Employee
+
+    call_command("seed_dev_data")
+    User = get_user_model()
+    hr_admin = User.objects.get(username="neema.mwakasege")
+    client = APIClient()
+    client.force_authenticate(user=hr_admin)
+
+    # Upload an October 2026 ZKTeco PDF where:
+    # - 000000001 (Baraka Kileo, SEC-ICT) is 100% punctual across Mon-Fri 2026-10-26..2026-10-30
+    # - 000000010 (Salma Bakari, SEC-COM-RAD) arrives late twice and misses 3 days in that week
+    doc = fitz.open()
+    page = doc.new_page(width=792, height=612)
+    page.insert_text((40, 40), "ZKTime Web 2.0.4.14958 - First In & Last Out", fontsize=13)
+    cols_x = [40, 170, 270, 390, 490, 590]
+    headers = ["Department Name", "Personnel No.", "First Name", "Att. Date", "First Check In", "Last Check Out"]
+    for x, h in zip(cols_x, headers):
+        page.insert_text((x, 85), h, fontsize=10)
+    rows = [
+        ("ICT", "000000001", "Baraka", "2026-10-26", "07:45", "17:10"),
+        ("ICT", "000000001", "Baraka", "2026-10-27", "07:50", "17:05"),
+        ("ICT", "000000001", "Baraka", "2026-10-28", "07:48", "17:12"),
+        ("ICT", "000000001", "Baraka", "2026-10-29", "07:52", "17:08"),
+        ("ICT", "000000001", "Baraka", "2026-10-30", "07:55", "17:04"),
+        ("COMMERCIAL RADIO", "000000010", "Salma", "2026-10-26", "09:40", "17:00"),
+        ("COMMERCIAL RADIO", "000000010", "Salma", "2026-10-27", "09:50", "17:00"),
+    ]
+    y = 108
+    for r in rows:
+        for x, val in zip(cols_x, r):
+            page.insert_text((x, y), val, fontsize=10)
+        y += 18
+    oct_pdf = doc.tobytes()
+    doc.close()
+
+    up_res = client.post(
+        "/api/biometrics/reports/upload/",
+        {"file": SimpleUploadedFile("zkteco_oct_late_range.pdf", oct_pdf, content_type="application/pdf")},
+        format="multipart",
+    )
+    assert up_res.status_code == 201
+
+    baraka = Employee.objects.get(personnel_no="000000001")
+    salma = Employee.objects.get(personnel_no="000000010")
+
+    # 1. Cross-month Employee Profile Date Range (2026-10-26 -> 2026-11-10)
+    prof_res = client.get(
+        f"/api/operations/employee-profile/{baraka.id}/?start_date=2026-10-26&end_date=2026-11-10"
+    )
+    assert prof_res.status_code == 200
+    assert prof_res.data["date_range"]["mode"] == "range"
+    assert prof_res.data["date_range"]["start_date"] == "2026-10-26"
+    assert prof_res.data["date_range"]["end_date"] == "2026-11-10"
+    assert prof_res.data["performance_summary"]["has_evaluated_activity"] is True
+    assert prof_res.data["performance_summary"]["worked_hours"] > 35
+    assert len(prof_res.data["visualizations"]["daily_timeline"]) >= 10
+    assert len(prof_res.data["visualizations"]["weekly_breakdown"]) >= 2
+    assert len(prof_res.data["visualizations"]["status_chart"]) >= 1
+
+    # 2. Analytics Overview for 2026-10-26..2026-10-30: verify descending employee & department rankings
+    ov_res = client.get("/api/analytics/overview/?start_date=2026-10-26&end_date=2026-10-30")
+    assert ov_res.status_code == 200
+    assert ov_res.data["date_range"]["label"] == "2026-10-26 to 2026-10-30"
+
+    drill = [e for e in ov_res.data["drilldown_employees"] if e["has_evaluated_activity"]]
+    scores = [e["performance_score"] for e in drill]
+    assert scores == sorted(scores, reverse=True)
+    assert drill[0]["personnel_no"] == "000000001"
+    assert drill[0]["performance_score"] >= 95.0
+
+    under_pnos = [e["personnel_no"] for e in ov_res.data["employee_performance"]["underperforming"]]
+    assert salma.personnel_no in under_pnos
+
+    # 3. Department Rankings: descending scores + underperforming departments surfaced
+    dept_all = [d for d in ov_res.data["department_performance"]["all_ranked_descending"] if d["has_evaluated_activity"]]
+    dept_scores = [d["performance_score"] for d in dept_all]
+    assert dept_scores == sorted(dept_scores, reverse=True)
+    assert any(d["code"] == "SEC-ICT" for d in ov_res.data["department_performance"]["best_performing"])
+    assert any(d["code"] == "SEC-COM-RAD" for d in ov_res.data["department_performance"]["underperforming"])
+
+    # 4. Institutional report generation with custom start_date & end_date
+    rep_res = client.get(
+        "/api/analytics/reports/generate/?report_code=INSTITUTIONAL_MONTHLY&start_date=2026-10-26&end_date=2026-11-10&export_format=json"
+    )
+    assert rep_res.status_code == 200
+    assert rep_res.data["metadata"]["period_label"] == "2026-10-26 to 2026-11-10"
+    assert "Performance Score (%)" in rep_res.data["columns"]
+
+
+
 
