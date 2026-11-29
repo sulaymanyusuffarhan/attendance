@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { UserPlus, ArrowRightLeft, Download, Upload, Eye, History, X } from "lucide-react";
 import { apiDownloadFile, apiFetch, statusChipClass, unwrapList } from "@/lib/api";
 import { EmployeeRecord, UserProfile } from "@/lib/types";
+import { TablePagination } from "@/components/TablePagination";
 
 interface Props {
   user: UserProfile;
@@ -21,6 +22,9 @@ export function EmployeesAndProfileModule({
     canManageEmployees || user.permissions.includes("org.manage_operational_subdivisions");
 
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
+  const [totalEmployees, setTotalEmployees] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [offices, setOffices] = useState<any[]>([]);
   const [units, setUnits] = useState<any[]>([]);
   const [schedules, setSchedules] = useState<any[]>([]);
@@ -63,21 +67,14 @@ export function EmployeesAndProfileModule({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function loadDirectory() {
+  async function loadReferenceLists() {
     try {
-      const params = new URLSearchParams({ page_size: "2000" });
-      if (search.trim()) params.set("search", search.trim());
-      if (officeFilter) params.set("office", officeFilter);
-      if (unitFilter) params.set("unit_subtree", unitFilter);
-
-      const [empRes, offRes, unitRes, schedRes, periodRes] = await Promise.all([
-        apiFetch(`/api/organization/employees/?${params.toString()}`),
+      const [offRes, unitRes, schedRes, periodRes] = await Promise.all([
         apiFetch("/api/core/offices/"),
         apiFetch("/api/organization/units/?page_size=250"),
         apiFetch("/api/schedules/templates/"),
         apiFetch("/api/biometrics/reports/periods/"),
       ]);
-      setEmployees(unwrapList(empRes));
       setOffices(unwrapList(offRes));
       setUnits(unwrapList(unitRes));
       setSchedules(unwrapList(schedRes));
@@ -85,15 +82,38 @@ export function EmployeesAndProfileModule({
         setProfileYear(periodRes.latest.year);
         setProfileMonth(periodRes.latest.month);
       }
+    } catch {
+      // Handled by loadDirectory if primary connection fails
+    }
+  }
+
+  async function loadDirectory(targetPage = page, targetPageSize = pageSize) {
+    try {
+      const params = new URLSearchParams({
+        page: String(targetPage),
+        page_size: String(targetPageSize),
+      });
+      if (search.trim()) params.set("search", search.trim());
+      if (officeFilter) params.set("office", officeFilter);
+      if (unitFilter) params.set("unit_subtree", unitFilter);
+
+      const empRes = await apiFetch(`/api/organization/employees/?${params.toString()}`);
+      const list = unwrapList<EmployeeRecord>(empRes);
+      setEmployees(list);
+      setTotalEmployees(typeof empRes?.count === "number" ? empRes.count : list.length);
     } catch (err: any) {
       setError(err?.message || "Failed to load employee directory.");
     }
   }
 
   useEffect(() => {
-    loadDirectory();
+    loadReferenceLists();
+  }, []);
+
+  useEffect(() => {
+    loadDirectory(page, pageSize);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, officeFilter, unitFilter]);
+  }, [page, pageSize, search, officeFilter, unitFilter]);
 
   async function loadEmployeeProfile(empId: number, yr = profileYear, mo = profileMonth) {
     setError(null);
@@ -339,12 +359,21 @@ export function EmployeesAndProfileModule({
               type="text"
               placeholder="e.g. 000000015 or Salma..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
             />
           </div>
           <div className="field">
             <label>Filter by Office</label>
-            <select value={officeFilter} onChange={(e) => setOfficeFilter(e.target.value)}>
+            <select
+              value={officeFilter}
+              onChange={(e) => {
+                setOfficeFilter(e.target.value);
+                setPage(1);
+              }}
+            >
               <option value="">All Offices</option>
               {offices.map((o) => (
                 <option key={o.id} value={o.id}>{o.name}</option>
@@ -353,7 +382,13 @@ export function EmployeesAndProfileModule({
           </div>
           <div className="field">
             <label>Filter by Organizational Subtree</label>
-            <select value={unitFilter} onChange={(e) => setUnitFilter(e.target.value)}>
+            <select
+              value={unitFilter}
+              onChange={(e) => {
+                setUnitFilter(e.target.value);
+                setPage(1);
+              }}
+            >
               <option value="">All Authorized Units</option>
               {units.map((u) => (
                 <option key={u.id} value={u.id}>{u.name}</option>
@@ -425,6 +460,17 @@ export function EmployeesAndProfileModule({
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalCount={totalEmployees}
+          page={page}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+          itemLabel="employees"
+        />
       </div>
 
       {/* Register Employee Modal */}

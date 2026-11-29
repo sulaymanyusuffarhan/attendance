@@ -576,3 +576,157 @@ def test_auto_create_employee_profiles_on_biometric_and_csv_import_and_alias_bac
     assert Employee.objects.filter(personnel_no="900503").exists()
 
 
+@pytest.mark.django_db
+def test_pdf_binary_js_stream_weekend_attendance_pagination_and_branding():
+    """
+    Verifies:
+      1. PDF binary stream containing random b'/JS' bytes or '/BaseFont /JSMincho' does NOT trigger false-positive
+         security rejection, while real PDF dictionary '/S /JS' or '/JavaScript (...)' is still rejected.
+      2. Employees who punch on Saturday, Sunday, or BOTH have their attendance recorded as PRESENT (with worked_minutes
+         and WEEKEND_DUTY flag) instead of overwritten as REST_DAY, while employees with NO weekend punches stay REST_DAY.
+      3. Weekend-capable schedule templates (SCHED_E Mon–Sat, SCHED_F Mon–Fri & Sun, SCHED_G 7-Day Mon–Sun) are seeded
+         and evaluate Saturday/Sunday as SCHEDULED working days.
+      4. Employee directory pagination (/api/organization/employees/?page=1&page_size=5) returns exact paginated slices.
+      5. Institutional report exports contain TBC branding without 'UKWELI NA UHAKIKA'.
+    """
+    import io
+    import fitz
+    import openpyxl
+    from django.contrib.auth import get_user_model
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.core.management import call_command
+    from rest_framework.test import APIClient
+    from apps.analytics.reports import render_report_excel
+    from apps.biometrics.parser import MaliciousOrInvalidPDFError, validate_pdf_bytes
+    from apps.operations.models import AttendanceDailySummary
+    from apps.organization.models import Employee
+    from apps.schedules.models import ScheduleAssignment, WorkSchedule
+
+    call_command("seed_dev_data")
+    User = get_user_model()
+    hr_admin = User.objects.get(username="neema.mwakasege")
+    client = APIClient()
+    client.force_authenticate(user=hr_admin)
+
+    # 1. Build a ZKTeco PDF covering Friday 2026-11-06, Saturday 2026-11-07, and Sunday 2026-11-08
+    #    - 910001 works Saturday & Sunday (both weekend days!)
+    #    - 910002 works Friday only and rests on Saturday & Sunday
+    doc = fitz.open()
+    page = doc.new_page(width=792, height=612)
+    page.insert_text((40, 40), "ZKTime Web 2.0.4.14958 - First In & Last Out", fontsize=13)
+    cols_x = [40, 170, 270, 390, 490, 590]
+    headers = ["Department Name", "Personnel No.", "First Name", "Att. Date", "First Check In", "Last Check Out"]
+    for x, h in zip(cols_x, headers):
+        page.insert_text((x, 85), h, fontsize=10)
+    rows = [
+        ("ICT", "910001", "Weekend Both", "2026-11-06", "07:50", "17:05"),  # Friday
+        ("ICT", "910001", "Weekend Both", "2026-11-07", "08:10", "16:40"),  # Saturday (510 mins)
+        ("ICT", "910001", "Weekend Both", "2026-11-08", "09:00", "15:00"),  # Sunday (360 mins)
+        ("ICT", "910002", "Weekday Rest", "2026-11-06", "07:55", "17:02"),  # Friday only
+    ]
+    y = 108
+    for r in rows:
+        for x, val in zip(cols_x, r):
+            page.insert_text((x, y), val, fontsize=10)
+        y += 18
+    clean_pdf = doc.tobytes()
+    doc.close()
+
+    # Inject a harmless binary stream containing b"/JS" and a harmless font name "/JSMincho" before %%EOF
+    eof_idx = clean_pdf.rfind(b"%%EOF")
+    benign_stream_injection = (
+        b"\n999 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /JSMincho /Length 28 >>\n"
+        b"stream\n\x89\x50\x4e/JS\x00/JavaScript\xff\xfeend\nendstream\nendobj\n"
+    )
+    pdf_with_binary_js = clean_pdf[:eof_idx] + benign_stream_injection + clean_pdf[eof_idx:]
+
+    # Must NOT fail validation!
+    validate_pdf_bytes(pdf_with_binary_js)
+
+    # Genuine PDF dictionary /JS action MUST still be blocked
+    malicious_pdf = (
+        clean_pdf[:eof_idx]
+        + b"\n998 0 obj\n<< /Type /Action /S /JS /JS (app.alert(1)) >>\nendobj\n"
+        + clean_pdf[eof_idx:]
+    )
+    with pytest.raises(MaliciousOrInvalidPDFError, match="Security policy violation"):
+        validate_pdf_bytes(malicious_pdf)
+
+    # Upload the PDF containing binary b"/JS" stream and verify Saturday + Sunday attendance!
+    up_res = client.post(
+        "/api/biometrics/reports/upload/",
+        {"file": SimpleUploadedFile("zkteco_weekend_nov2026.pdf", pdf_with_binary_js, content_type="application/pdf")},
+        format="multipart",
+    )
+    assert up_res.status_code == 201
+
+    emp_weekend = Employee.objects.get(personnel_no="910001")
+    emp_weekday = Employee.objects.get(personnel_no="910002")
+
+    sat_summary = AttendanceDailySummary.objects.get(employee=emp_weekend, attendance_date="2026-11-07")
+    sun_summary = AttendanceDailySummary.objects.get(employee=emp_weekend, attendance_date="2026-11-08")
+    assert sat_summary.attendance_status == "PRESENT"
+    assert sat_summary.worked_minutes == 510
+    assert "WEEKEND_DUTY" in sat_summary.secondary_flags
+    assert sun_summary.attendance_status == "PRESENT"
+    assert sun_summary.worked_minutes == 360
+    assert "WEEKEND_DUTY" in sun_summary.secondary_flags
+
+    # Meanwhile 910002 who did NOT punch on Saturday/Sunday remains REST_DAY (never penalized as absent!)
+    rest_sat = AttendanceDailySummary.objects.get(employee=emp_weekday, attendance_date="2026-11-07")
+    rest_sun = AttendanceDailySummary.objects.get(employee=emp_weekday, attendance_date="2026-11-08")
+    assert rest_sat.attendance_status == "REST_DAY"
+    assert rest_sun.attendance_status == "REST_DAY"
+
+    # 3. Verify SCHED_E (Mon–Sat), SCHED_F (Mon–Fri & Sun), and SCHED_G (7-Day Mon–Sun) templates exist
+    sched_res = client.get("/api/schedules/templates/")
+    assert sched_res.status_code == 200
+    codes = {t["code"]: t["working_days"] for t in sched_res.data.get("results", sched_res.data)}
+    assert codes["SCHED_E"] == [0, 1, 2, 3, 4, 5]
+    assert codes["SCHED_F"] == [0, 1, 2, 3, 4, 6]
+    assert codes["SCHED_G"] == [0, 1, 2, 3, 4, 5, 6]
+
+    # Assign SCHED_E (Mon–Sat) to 910001 and verify Saturday becomes SCHEDULED (LATE/ON_TIME evaluated)
+    sched_e = WorkSchedule.objects.get(code="SCHED_E")
+    ScheduleAssignment.objects.filter(employee=emp_weekend).update(schedule=sched_e)
+    emp_weekend.default_schedule = sched_e
+    emp_weekend.save(update_fields=["default_schedule"])
+    reproc = client.post(f"/api/biometrics/reports/{up_res.data['id']}/reprocess/")
+    assert reproc.status_code == 200
+    sat_summary.refresh_from_db()
+    assert sat_summary.assigned_schedule_id == sched_e.id
+    assert sat_summary.calculation_trace.get("day_type") == "SCHEDULED"
+    assert sat_summary.attendance_status in {"ON_TIME", "EARLY_DEPARTURE"}  # 08:10 arrival within 15m grace, 16:40 departure
+
+    # 4. Verify Employee Directory pagination (?page=1&page_size=5)
+    page1 = client.get("/api/organization/employees/?page=1&page_size=5")
+    page2 = client.get("/api/organization/employees/?page=2&page_size=5")
+    assert page1.status_code == 200
+    assert page2.status_code == 200
+    assert len(page1.data["results"]) == 5
+    assert page1.data["count"] >= 10
+    assert {e["id"] for e in page1.data["results"]}.isdisjoint({e["id"] for e in page2.data["results"]})
+
+    # 5. Verify report export header does NOT include 'UKWELI NA UHAKIKA'
+    xlsx_bytes = render_report_excel(
+        {
+            "metadata": {
+                "title": "Monthly Report",
+                "period_label": "2026-11",
+                "unit_label": "All TBC Units",
+                "office_label": "Consolidated",
+                "generated_at": "2026-11-28T06:00:00Z",
+                "generated_by": "neema.mwakasege",
+            },
+            "summary": {"total": 2},
+            "columns": ["Employee"],
+            "rows": [["Weekend Both"]],
+        }
+    )
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    header_text = str(wb.active["A1"].value or "")
+    assert "TANZANIA BROADCASTING CORPORATION (TBC)" in header_text
+    assert "UHAKIKA" not in header_text.upper()
+
+
+

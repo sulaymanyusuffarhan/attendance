@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { MapPin, FilePlus, ShieldAlert, CheckCircle2, XCircle, Edit3, History } from "lucide-react";
 import { apiFetch, statusChipClass, unwrapList } from "@/lib/api";
 import { UserProfile } from "@/lib/types";
+import { TablePagination, useClientPagination } from "@/components/TablePagination";
 
 interface Props {
   user: UserProfile;
@@ -23,6 +24,7 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
   const [leaves, setLeaves] = useState<any[]>([]);
   const [exceptions, setExceptions] = useState<any[]>([]);
   const [anomalies, setAnomalies] = useState<any[]>([]);
+  const [anomalySearch, setAnomalySearch] = useState("");
 
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -316,6 +318,34 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
       setError(err?.message || "Resolution failed.");
     }
   }
+
+  const filteredAnomalies = useMemo(() => {
+    const q = anomalySearch.trim().toLowerCase();
+    if (!q) return anomalies;
+    return anomalies.filter(
+      (a) =>
+        String(a.employee_name || "").toLowerCase().includes(q) ||
+        String(a.personnel_no || "").toLowerCase().includes(q) ||
+        String(a.anomaly_type || "").toLowerCase().includes(q) ||
+        String(a.office_name || "").toLowerCase().includes(q)
+    );
+  }, [anomalies, anomalySearch]);
+
+  const pendingExceptions = useMemo(
+    () =>
+      exceptions.filter((e) =>
+        ["SUBMITTED", "PENDING_REVIEW", "ADDITIONAL_INFO_REQUIRED"].includes(e.status)
+      ),
+    [exceptions]
+  );
+  const openAnomalies = useMemo(
+    () => anomalies.filter((a) => ["OPEN", "EXPLANATION_SUBMITTED", "UNDER_REVIEW"].includes(a.status)),
+    [anomalies]
+  );
+
+  const anomaliesPagination = useClientPagination(filteredAnomalies, 25);
+  const pendingExcPagination = useClientPagination(pendingExceptions, 25);
+  const openAnomaliesPagination = useClientPagination(openAnomalies, 25);
 
   function renderHistoryModal() {
     if (!historyModal) return null;
@@ -917,9 +947,21 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
         {message && <div className="alert-success">{message}</div>}
 
         <div className="md-card">
-          <h3 className="md-card-title" style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 8 }}>
-            <ShieldAlert size={18} color="#b45309" /> Detected Biometric &amp; Attendance Anomalies ({anomalies.length})
-          </h3>
+          <div className="md-card-header" style={{ flexWrap: "wrap", gap: 12 }}>
+            <h3 className="md-card-title" style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+              <ShieldAlert size={18} color="#b45309" /> Detected Biometric &amp; Attendance Anomalies ({filteredAnomalies.length})
+            </h3>
+            <input
+              type="text"
+              placeholder="Search Personnel No., Name, Type, or Office..."
+              value={anomalySearch}
+              onChange={(e) => {
+                setAnomalySearch(e.target.value);
+                anomaliesPagination.setPage(1);
+              }}
+              style={{ minWidth: 260, padding: "6px 10px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 12.5 }}
+            />
+          </div>
           <div className="table-wrap">
             <table className="data-table">
               <thead>
@@ -935,7 +977,7 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
                 </tr>
               </thead>
               <tbody>
-                {anomalies.map((a) => (
+                {anomaliesPagination.pagedItems.map((a) => (
                   <tr key={a.id}>
                     <td>{a.anomaly_date}</td>
                     <td>
@@ -972,6 +1014,14 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
               </tbody>
             </table>
           </div>
+          <TablePagination
+            totalCount={anomaliesPagination.totalCount}
+            page={anomaliesPagination.page}
+            pageSize={anomaliesPagination.pageSize}
+            onPageChange={anomaliesPagination.setPage}
+            onPageSizeChange={anomaliesPagination.setPageSize}
+            itemLabel="anomalies"
+          />
         </div>
 
         {explainTarget && (
@@ -1025,11 +1075,6 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
   }
 
   // HR Review Centre
-  const pendingExceptions = exceptions.filter((e) =>
-    ["SUBMITTED", "PENDING_REVIEW", "ADDITIONAL_INFO_REQUIRED"].includes(e.status)
-  );
-  const openAnomalies = anomalies.filter((a) => ["OPEN", "EXPLANATION_SUBMITTED", "UNDER_REVIEW"].includes(a.status));
-
   return (
     <div>
       <div className="notice-banner">
@@ -1057,7 +1102,7 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
               </tr>
             </thead>
             <tbody>
-              {pendingExceptions.map((ex) => (
+              {pendingExcPagination.pagedItems.map((ex) => (
                 <tr key={ex.id}>
                   <td><strong>{ex.employee_name}</strong><div style={{ fontSize: 11, color: "#64748b" }}>{ex.unit_name}</div></td>
                   <td>{ex.reason_category}</td>
@@ -1097,6 +1142,16 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
             </tbody>
           </table>
         </div>
+        {pendingExceptions.length > 0 && (
+          <TablePagination
+            totalCount={pendingExcPagination.totalCount}
+            page={pendingExcPagination.page}
+            pageSize={pendingExcPagination.pageSize}
+            onPageChange={pendingExcPagination.setPage}
+            onPageSizeChange={pendingExcPagination.setPageSize}
+            itemLabel="requests"
+          />
+        )}
       </div>
 
       <div className="md-card">
@@ -1115,7 +1170,7 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
               </tr>
             </thead>
             <tbody>
-              {openAnomalies.slice(0, 30).map((a) => (
+              {openAnomaliesPagination.pagedItems.map((a) => (
                 <tr key={a.id}>
                   <td>{a.anomaly_date}</td>
                   <td><strong>{a.employee_name || a.personnel_no || "Institutional"}</strong></td>
@@ -1127,6 +1182,14 @@ export function DutyLeaveAnomaliesReviewModule({ user, section }: Props) {
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalCount={openAnomaliesPagination.totalCount}
+          page={openAnomaliesPagination.page}
+          pageSize={openAnomaliesPagination.pageSize}
+          onPageChange={openAnomaliesPagination.setPage}
+          onPageSizeChange={openAnomaliesPagination.setPageSize}
+          itemLabel="anomalies"
+        />
       </div>
     </div>
   );

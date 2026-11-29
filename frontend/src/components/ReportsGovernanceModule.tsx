@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { FileSpreadsheet, FileText, Download, KeyRound, Shield, Bell, Settings, Database } from "lucide-react";
 import { apiDownloadFile, apiFetch, statusChipClass, unwrapList } from "@/lib/api";
 import { UserProfile } from "@/lib/types";
+import { TablePagination, useClientPagination } from "@/components/TablePagination";
 
 interface Props {
   user: UserProfile;
@@ -23,6 +24,7 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
   const [reportPreview, setReportPreview] = useState<any | null>(null);
 
   const [usersList, setUsersList] = useState<any[]>([]);
+  const [userSearch, setUserSearch] = useState("");
   const [rolesList, setRolesList] = useState<any[]>([]);
   const [resetResult, setResetResult] = useState<any | null>(null);
   const [roleAssignTarget, setRoleAssignTarget] = useState<any | null>(null);
@@ -59,7 +61,7 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
         .catch((e) => setError(e.message));
     } else if (section === "users") {
       Promise.all([
-        apiFetch("/api/core/users/?page_size=200"),
+        apiFetch("/api/core/users/?page_size=2000"),
         apiFetch("/api/core/roles/"),
         apiFetch("/api/organization/units/?page_size=250"),
       ])
@@ -100,6 +102,20 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
         .catch((e) => setError(e.message));
     }
   }, [section, reportCode, year, month, unitId, officeId]);
+
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return usersList;
+    return usersList.filter(
+      (u) =>
+        String(u.username || "").toLowerCase().includes(q) ||
+        String(u.full_name || "").toLowerCase().includes(q)
+    );
+  }, [usersList, userSearch]);
+
+  const reportRowsPagination = useClientPagination<any[]>(reportPreview?.rows || [], 25);
+  const usersPagination = useClientPagination<any>(filteredUsers, 25);
+  const auditPagination = useClientPagination<any>(auditLogs, 25);
 
   function downloadReport(fmt: "pdf" | "xlsx" | "csv") {
     const params = new URLSearchParams({
@@ -188,11 +204,11 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
               <img
                 src="/tbc-logo.png"
                 alt="TBC Official Logo"
-                style={{ width: 58, height: "auto", borderRadius: 8, background: "#000", padding: 3 }}
+                style={{ width: 58, height: "auto", filter: "drop-shadow(0 3px 8px rgba(15, 23, 42, 0.18))" }}
               />
               <div>
                 <div style={{ fontSize: 11, fontWeight: 700, color: "#0b3d91", letterSpacing: "0.04em" }}>
-                  TANZANIA BROADCASTING CORPORATION (TBC) — UKWELI NA UHAKIKA
+                  TANZANIA BROADCASTING CORPORATION (TBC)
                 </div>
                 <h3 className="md-card-title">{reportPreview.metadata.title}</h3>
                 <p className="md-card-subtitle">
@@ -220,7 +236,7 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
                   </tr>
                 </thead>
                 <tbody>
-                  {(reportPreview.rows || []).map((r: any[], idx: number) => (
+                  {reportRowsPagination.pagedItems.map((r: any[], idx: number) => (
                     <tr key={idx}>
                       {r.map((cell, cIdx) => (
                         <td key={cIdx}>{String(cell ?? "--")}</td>
@@ -237,6 +253,14 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              totalCount={reportRowsPagination.totalCount}
+              page={reportRowsPagination.page}
+              pageSize={reportRowsPagination.pageSize}
+              onPageChange={reportRowsPagination.setPage}
+              onPageSizeChange={reportRowsPagination.setPageSize}
+              itemLabel="rows"
+            />
           </div>
         )}
       </div>
@@ -250,9 +274,21 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
         {message && <div className="alert-success">{message}</div>}
 
         <div className="md-card">
-          <h3 className="md-card-title" style={{ marginBottom: 14, display: "flex", alignItems: "center", gap: 8 }}>
-            <Shield size={18} color="#0b3d91" /> User Accounts, Multi-Role RBAC &amp; Session Security
-          </h3>
+          <div className="md-card-header" style={{ flexWrap: "wrap", gap: 12 }}>
+            <h3 className="md-card-title" style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+              <Shield size={18} color="#0b3d91" /> User Accounts, Multi-Role RBAC &amp; Session Security ({filteredUsers.length})
+            </h3>
+            <input
+              type="text"
+              placeholder="Search username or full name..."
+              value={userSearch}
+              onChange={(e) => {
+                setUserSearch(e.target.value);
+                usersPagination.setPage(1);
+              }}
+              style={{ minWidth: 240, padding: "6px 10px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 12.5 }}
+            />
+          </div>
           <div className="table-wrap">
             <table className="data-table">
               <thead>
@@ -266,7 +302,7 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
                 </tr>
               </thead>
               <tbody>
-                {usersList.map((u) => (
+                {usersPagination.pagedItems.map((u) => (
                   <tr key={u.id}>
                     <td><code>{u.username}</code></td>
                     <td><strong>{u.full_name || "--"}</strong></td>
@@ -299,7 +335,7 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
                           className="btn btn-outlined btn-sm"
                           onClick={async () => {
                             await apiFetch(`/api/core/users/${u.id}/toggle-active/`, { method: "POST" });
-                            const refreshed = await apiFetch("/api/core/users/?page_size=200");
+                            const refreshed = await apiFetch("/api/core/users/?page_size=2000");
                             setUsersList(unwrapList(refreshed));
                           }}
                         >
@@ -312,6 +348,14 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
               </tbody>
             </table>
           </div>
+          <TablePagination
+            totalCount={usersPagination.totalCount}
+            page={usersPagination.page}
+            pageSize={usersPagination.pageSize}
+            onPageChange={usersPagination.setPage}
+            onPageSizeChange={usersPagination.setPageSize}
+            itemLabel="user accounts"
+          />
         </div>
 
         {resetResult && (
@@ -469,7 +513,7 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
               </tr>
             </thead>
             <tbody>
-              {auditLogs.map((log) => (
+                {auditPagination.pagedItems.map((log) => (
                 <tr key={log.id}>
                   <td>{log.created_at?.slice(0, 19).replace("T", " ")}</td>
                   <td><code>{log.actor_username}</code></td>
@@ -485,6 +529,14 @@ export function ReportsGovernanceModule({ user, section, onNotificationsUpdated 
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalCount={auditPagination.totalCount}
+          page={auditPagination.page}
+          pageSize={auditPagination.pageSize}
+          onPageChange={auditPagination.setPage}
+          onPageSizeChange={auditPagination.setPageSize}
+          itemLabel="audit events"
+        />
       </div>
     );
   }

@@ -1,9 +1,22 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Calendar, Clock, Copy, Send, AlertTriangle, CheckCircle, History } from "lucide-react";
 import { ApiError, apiFetch, statusChipClass, unwrapList } from "@/lib/api";
 import { UserProfile } from "@/lib/types";
+import { TablePagination, useClientPagination } from "@/components/TablePagination";
+
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function formatWorkingDays(days: number[] | undefined): string {
+  const sorted = Array.from(new Set((days || []).map(Number))).sort((a, b) => a - b);
+  if (sorted.length === 7) return "Mon – Sun (All 7 Days)";
+  if (sorted.join(",") === "0,1,2,3,4") return "Mon – Fri (Sat/Sun Rest)";
+  if (sorted.join(",") === "0,1,2,3,4,5") return "Mon – Sat (Sun Rest)";
+  if (sorted.join(",") === "0,1,2,3,4,6") return "Mon – Fri & Sun (Sat Rest)";
+  if (sorted.join(",") === "5,6") return "Sat & Sun (Weekend)";
+  return sorted.map((d) => DAY_NAMES[d] || String(d)).join(", ") || "Rostered";
+}
 
 interface Props {
   user: UserProfile;
@@ -48,6 +61,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
   const [holidays, setHolidays] = useState<any[]>([]);
 
   const [weekStart, setWeekStart] = useState("2026-11-02");
+  const [rosterSearch, setRosterSearch] = useState("");
   const [selectedUnit, setSelectedUnit] = useState("");
   const [copySourceWeek, setCopySourceWeek] = useState("2026-11-02");
   const [copyTargetWeek, setCopyTargetWeek] = useState("2026-11-16");
@@ -241,26 +255,48 @@ export function SchedulesAndShiftsModule({ user }: Props) {
           start_time: editingTemplate.start_time,
           end_time: editingTemplate.end_time,
           grace_minutes: Number(editingTemplate.grace_minutes),
+          working_days: Array.isArray(editingTemplate.working_days)
+            ? [...editingTemplate.working_days].sort((a: number, b: number) => a - b)
+            : [0, 1, 2, 3, 4],
         }),
       });
       setEditingTemplate(null);
-      setMessage("Schedule template parameters updated.");
+      setMessage("Schedule template parameters and working days updated.");
       await loadSchedulesData();
     } catch (err: any) {
       setError(err?.message || "Could not update schedule template.");
     }
   }
 
-  // Index weekly assignments by `${empId}_${date}`
+  // Index weekly assignments by `${empId}_${date}` and templates by code
   const cellMap = new Map<string, any>();
   assignments.forEach((a) => {
     cellMap.set(`${a.employee}_${a.shift_date}`, a);
   });
+  const templateByCode = useMemo(() => {
+    const map = new Map<string, any>();
+    templates.forEach((t) => map.set(t.code, t));
+    return map;
+  }, [templates]);
+
+  const filteredRosterEmployees = useMemo(() => {
+    const q = rosterSearch.trim().toLowerCase();
+    if (!q) return employees;
+    return employees.filter(
+      (emp) =>
+        String(emp.full_name || "").toLowerCase().includes(q) ||
+        String(emp.personnel_no || "").toLowerCase().includes(q) ||
+        String(emp.default_schedule_code || "").toLowerCase().includes(q)
+    );
+  }, [employees, rosterSearch]);
+
+  const rosterPagination = useClientPagination(filteredRosterEmployees, 25);
+  const historyPagination = useClientPagination(scheduleHistory, 25);
 
   return (
     <div>
       <div className="notice-banner">
-        <strong>TBC Schedule &amp; Broadcast Shift Management:</strong> Supports Normal Monday–Friday Office Hours (Schedule D, weekends automatically evaluated as Rest Days), Morning (06:00–14:00), Afternoon/Evening (14:00–23:00), Overnight Shifts (22:00–06:00 crossing midnight with next-morning pairing), explicit Rest Days, and effective-dated Historical Schedule Changes without overwriting earlier dates.
+        <strong>TBC Schedule &amp; Broadcast Shift Management:</strong> Supports Normal Monday–Friday (Schedule D), Monday–Saturday (Schedule E), Monday–Friday &amp; Sunday (Schedule F), 7-Day Continuous (Schedule G), Morning (06:00–14:00), Afternoon/Evening (14:00–23:00), Overnight Shifts (22:00–06:00), and automatic biometric attendance recognition whenever staff report to work on Saturday, Sunday, or both.
       </div>
 
       {error && <div className="alert-error">{error}</div>}
@@ -296,11 +332,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                 <tr key={t.id}>
                   <td><code>{t.code}</code></td>
                   <td><strong>{t.name}</strong></td>
-                  <td>
-                    {(t.working_days || []).length === 5
-                      ? "Mon – Fri (Sat/Sun Rest)"
-                      : "Rostered / All Days"}
-                  </td>
+                  <td>{formatWorkingDays(t.working_days)}</td>
                   <td>{t.earliest_arrival ? t.earliest_arrival.slice(0, 5) : "--"}</td>
                   <td>{t.start_time.slice(0, 5)}</td>
                   <td>{t.end_time.slice(0, 5)}</td>
@@ -432,6 +464,22 @@ export function SchedulesAndShiftsModule({ user }: Props) {
           </div>
         )}
 
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 10, flexWrap: "wrap" }}>
+          <div style={{ fontSize: 12.5, color: "#64748b" }}>
+            Showing weekly schedule &amp; shift matrix ({filteredRosterEmployees.length} employees)
+          </div>
+          <input
+            type="text"
+            placeholder="Search employee name, personnel no., or schedule..."
+            value={rosterSearch}
+            onChange={(e) => {
+              setRosterSearch(e.target.value);
+              rosterPagination.setPage(1);
+            }}
+            style={{ minWidth: 260, padding: "6px 10px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 12.5 }}
+          />
+        </div>
+
         <div className="table-wrap">
           <table className="data-table">
             <thead>
@@ -443,17 +491,23 @@ export function SchedulesAndShiftsModule({ user }: Props) {
               </tr>
             </thead>
             <tbody>
-              {employees.slice(0, 25).map((emp) => (
+              {rosterPagination.pagedItems.map((emp) => (
                 <tr key={emp.id}>
                   <td>
                     <strong>{emp.full_name}</strong>
-                    <div style={{ fontSize: 11, color: "#64748b" }}>Base: {emp.default_schedule_code || "--"}</div>
+                    <div style={{ fontSize: 11, color: "#64748b" }}>
+                      <code>{emp.personnel_no}</code> • Base: {emp.default_schedule_code || "--"}
+                    </div>
                   </td>
                   {weekDates.map((d) => {
                     const cell = cellMap.get(`${emp.id}_${d}`);
-                    const dow = new Date(`${d}T00:00:00`).getDay();
-                    const isWeekendBaseRest =
-                      !cell && emp.default_schedule_code === "SCHED_D" && (dow === 0 || dow === 6);
+                    const jsDow = new Date(`${d}T00:00:00`).getDay();
+                    const pyWeekday = (jsDow + 6) % 7;
+                    const baseSched = emp.default_schedule_code
+                      ? templateByCode.get(emp.default_schedule_code)
+                      : null;
+                    const activeDays: number[] = baseSched?.working_days || [0, 1, 2, 3, 4];
+                    const isBaseRest = !cell && Boolean(baseSched) && !activeDays.includes(pyWeekday);
                     return (
                       <td key={d}>
                         {cell ? (
@@ -473,8 +527,8 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                               {cell.schedule_code || cell.assignment_type}
                             </span>
                           </button>
-                        ) : isWeekendBaseRest ? (
-                          <span className="chip chip-neutral" title="Mon–Fri Normal Schedule Weekend Rest Day">
+                        ) : isBaseRest ? (
+                          <span className="chip chip-neutral" title="Scheduled Rest Day (Biometric punches still count if worked)">
                             REST
                           </span>
                         ) : (
@@ -490,6 +544,14 @@ export function SchedulesAndShiftsModule({ user }: Props) {
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalCount={rosterPagination.totalCount}
+          page={rosterPagination.page}
+          pageSize={rosterPagination.pageSize}
+          onPageChange={rosterPagination.setPage}
+          onPageSizeChange={rosterPagination.setPageSize}
+          itemLabel="employees"
+        />
       </div>
 
       {/* Effective-Dated Base Schedule Assignment & Historical Schedule Changes */}
@@ -565,7 +627,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
           </form>
         )}
 
-        <div className="table-wrap" style={{ maxHeight: 320, overflowY: "auto" }}>
+        <div className="table-wrap">
           <table className="data-table">
             <thead>
               <tr>
@@ -579,7 +641,7 @@ export function SchedulesAndShiftsModule({ user }: Props) {
               </tr>
             </thead>
             <tbody>
-              {scheduleHistory.map((sh) => (
+              {historyPagination.pagedItems.map((sh) => (
                 <tr key={sh.id}>
                   <td>
                     <strong>{sh.employee_name}</strong>
@@ -602,6 +664,14 @@ export function SchedulesAndShiftsModule({ user }: Props) {
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalCount={historyPagination.totalCount}
+          page={historyPagination.page}
+          pageSize={historyPagination.pageSize}
+          onPageChange={historyPagination.setPage}
+          onPageSizeChange={historyPagination.setPageSize}
+          itemLabel="schedule records"
+        />
       </div>
 
       {/* Weekly Shift Plans Publishing Status + Holidays */}
@@ -769,6 +839,44 @@ export function SchedulesAndShiftsModule({ user }: Props) {
                   onChange={(e) => setEditingTemplate({ ...editingTemplate, grace_minutes: e.target.value })}
                   required
                 />
+              </div>
+            </div>
+            <div className="field" style={{ marginBottom: 16 }}>
+              <label>Scheduled Working Days (Support Saturday, Sunday, or Both)</label>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 6 }}>
+                {DAY_NAMES.map((dayLabel, idx) => {
+                  const selected = (editingTemplate.working_days || []).includes(idx);
+                  return (
+                    <label
+                      key={dayLabel}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        padding: "5px 10px",
+                        borderRadius: 8,
+                        border: selected ? "1px solid #0b3d91" : "1px solid #cbd5e1",
+                        background: selected ? "#eff6ff" : "#fff",
+                        fontSize: 12.5,
+                        fontWeight: selected ? 600 : 400,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selected}
+                        onChange={(e) => {
+                          const cur: number[] = editingTemplate.working_days || [];
+                          const next = e.target.checked
+                            ? Array.from(new Set([...cur, idx]))
+                            : cur.filter((d) => d !== idx);
+                          setEditingTemplate({ ...editingTemplate, working_days: next });
+                        }}
+                      />
+                      {dayLabel}
+                    </label>
+                  );
+                })}
               </div>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

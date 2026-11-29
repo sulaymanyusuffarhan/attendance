@@ -28,6 +28,7 @@ from .models import (
     WeeklyShiftAssignment,
     WeeklyShiftPlan,
     WorkSchedule,
+    seed_default_schedules_and_holidays,
 )
 from .serializers import (
     PublicHolidaySerializer,
@@ -44,6 +45,11 @@ class WorkScheduleViewSet(viewsets.ModelViewSet):
     serializer_class = WorkScheduleSerializer
     permission_classes = [ActiveChangedPasswordPermission]
     filterset_fields = ["category", "is_shift_template", "is_active", "crosses_midnight"]
+
+    def get_queryset(self):
+        if not WorkSchedule.objects.filter(code="SCHED_E").exists():
+            seed_default_schedules_and_holidays()
+        return WorkSchedule.objects.all()
 
     def perform_create(self, serializer):
         assert_has_permission(self.request.user, ["schedules.manage_templates"])
