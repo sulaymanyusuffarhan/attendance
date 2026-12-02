@@ -119,6 +119,10 @@ class EmployeeSerializer(serializers.ModelSerializer):
     reporting_manager_name = serializers.CharField(source="reporting_manager.full_name", read_only=True, default=None)
     default_schedule_name = serializers.CharField(source="default_schedule.name", read_only=True, default=None)
     default_schedule_code = serializers.CharField(source="default_schedule.code", read_only=True, default=None)
+    is_sample_demo = serializers.SerializerMethodField()
+
+    def get_is_sample_demo(self, obj: Employee) -> bool:
+        return bool(obj.official_email and obj.official_email.lower().endswith("@dev.tbc.local"))
 
     class Meta:
         model = Employee
@@ -154,6 +158,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "default_schedule_name",
             "default_schedule_code",
             "assignment_effective_date",
+            "is_sample_demo",
             "created_at",
             "updated_at",
         ]

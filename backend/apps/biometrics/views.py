@@ -5,7 +5,7 @@ import logging
 
 from django.core.files.base import ContentFile
 from django.utils import timezone
-from rest_framework import status, viewsets
+from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -32,7 +32,7 @@ from .serializers import (
     ReportProcessingJobSerializer,
     UploadedReportSerializer,
 )
-from .services import execute_report_processing
+from .services import backfill_missing_employees_for_report, execute_report_processing
 from .tasks import process_uploaded_report_task
 
 logger = logging.getLogger(__name__)
@@ -55,7 +55,7 @@ def _dispatch_report_processing(report_id: int, actor_id: int) -> None:
         execute_report_processing(report_id=report_id, triggered_by_id=actor_id)
 
 
-class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
+class UploadedReportViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
     queryset = UploadedReport.objects.select_related("uploaded_by", "approved_by").prefetch_related("processing_jobs")
     serializer_class = UploadedReportSerializer
     permission_classes = [
@@ -68,6 +68,28 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
     ]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
     filterset_fields = ["status", "report_type"]
+
+    def perform_destroy(self, instance: UploadedReport):
+        assert_has_permission(
+            self.request.user,
+            ["biometrics.manage_imports", "hr.manage_employees", "system.configure"],
+        )
+        from apps.operations.models import AttendanceAnomaly, AttendanceDailySummary
+
+        filename = instance.original_filename
+        rep_id = instance.id
+        AttendanceDailySummary.objects.filter(source_report=instance).delete()
+        AttendanceAnomaly.objects.filter(source_report=instance).delete()
+        instance.delete()
+        record_audit(
+            actor=self.request.user,
+            action="REPORT_DELETED",
+            module="BIOMETRICS",
+            target_type="UploadedReport",
+            target_id=rep_id,
+            request=self.request,
+            after_state={"filename": filename},
+        )
 
     @action(detail=False, methods=["post"], url_path="upload")
     def upload_pdf(self, request):
@@ -96,14 +118,47 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         force_reprocess = str(request.data.get("force_reprocess", "")).lower() in {"1", "true", "yes"}
+        import_missing_only = str(request.data.get("import_missing_only", "")).lower() in {"1", "true", "yes"}
+        raw_pref_office = request.data.get("default_office_id")
+        pref_office_id = int(raw_pref_office) if raw_pref_office and str(raw_pref_office).isdigit() else None
+
         existing = UploadedReport.objects.filter(sha256_hash=sha256_hash).first()
         if existing:
+            has_unlinked_rows = ExtractedAttendanceRecord.objects.filter(
+                report=existing,
+                matched_employee__isnull=True,
+            ).exists()
+
+            if (has_unlinked_rows or import_missing_only) and not force_reprocess and existing.status not in {"FAILED", "QUEUED"}:
+                backfill_res = backfill_missing_employees_for_report(
+                    report_id=existing.id,
+                    triggered_by_id=request.user.id,
+                    default_office_id=pref_office_id,
+                )
+                existing.refresh_from_db()
+                record_audit(
+                    actor=request.user,
+                    action="REPORT_BACKFILLED_MISSING_EMPLOYEES",
+                    module="BIOMETRICS",
+                    target_type="UploadedReport",
+                    target_id=existing.id,
+                    request=request,
+                    after_state=backfill_res,
+                )
+                payload = UploadedReportSerializer(existing).data
+                payload["backfill_result"] = backfill_res
+                return Response(payload, status=status.HTTP_200_OK)
+
             if existing.status in {"FAILED", "QUEUED"} or force_reprocess:
                 safe_name = upload.name.replace("..", "").replace("/", "_").replace("\\", "_")
                 if not existing.file or not existing.file.storage.exists(existing.file.name):
                     existing.file.save(safe_name, ContentFile(raw_bytes), save=False)
+                if pref_office_id:
+                    s = dict(existing.summary or {})
+                    s["preferred_office_id"] = pref_office_id
+                    existing.summary = s
                 existing.status = "QUEUED"
-                existing.save(update_fields=["file", "status", "updated_at"])
+                existing.save(update_fields=["file", "status", "summary", "updated_at"])
                 _dispatch_report_processing(existing.id, request.user.id)
                 existing.refresh_from_db()
                 record_audit(
@@ -121,8 +176,8 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
                 {
                     "detail": (
                         f"Duplicate report prevented: an identical PDF ('{existing.original_filename}', "
-                        f"uploaded {existing.created_at.strftime('%Y-%m-%d %H:%M')}) already exists with status {existing.status}. "
-                        "Click Reprocess if you want to re-run reconciliation."
+                        f"uploaded {existing.created_at.strftime('%Y-%m-%d %H:%M')}) already exists with status {existing.status} "
+                        "and all extracted employees are already imported. Click Reprocess if you want a full re-reconciliation."
                     ),
                     "existing_report_id": existing.id,
                     "sha256_hash": sha256_hash,
@@ -131,6 +186,7 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
             )
 
         safe_name = upload.name.replace("..", "").replace("/", "_").replace("\\", "_")
+        initial_summary = {"preferred_office_id": pref_office_id} if pref_office_id else {}
         report = UploadedReport.objects.create(
             original_filename=safe_name,
             file_size_bytes=len(raw_bytes),
@@ -138,6 +194,7 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
             source_system=request.data.get("source_system") or "ZKTime Web 2.0.4.14958",
             report_type=request.data.get("report_type") or "FIRST_IN_LAST_OUT",
             status="QUEUED",
+            summary=initial_summary,
             uploaded_by=request.user,
         )
         report.file.save(safe_name, ContentFile(raw_bytes), save=True)
@@ -184,6 +241,44 @@ class UploadedReportViewSet(viewsets.ReadOnlyModelViewSet):
             request=request,
         )
         return Response(UploadedReportSerializer(report).data)
+
+    @action(detail=True, methods=["post"], url_path="backfill-missing")
+    def backfill_missing(self, request, pk=None):
+        """
+        Import ONLY missing employees (e.g. Personnel IDs whose sample employee profiles
+        were deleted) from this report without touching or duplicating existing employees.
+        """
+        assert_has_permission(
+            request.user,
+            [
+                "biometrics.manage_imports",
+                "biometrics.upload_report",
+                "org.manage_official_structure",
+                "hr.manage_employees",
+                "system.configure",
+            ],
+        )
+        report: UploadedReport = self.get_object()
+        raw_pref_office = request.data.get("default_office_id")
+        pref_office_id = int(raw_pref_office) if raw_pref_office and str(raw_pref_office).isdigit() else None
+        res = backfill_missing_employees_for_report(
+            report_id=report.id,
+            triggered_by_id=request.user.id,
+            default_office_id=pref_office_id,
+        )
+        report.refresh_from_db()
+        record_audit(
+            actor=request.user,
+            action="REPORT_BACKFILLED_MISSING_EMPLOYEES",
+            module="BIOMETRICS",
+            target_type="UploadedReport",
+            target_id=report.id,
+            request=request,
+            after_state=res,
+        )
+        payload = UploadedReportSerializer(report).data
+        payload["backfill_result"] = res
+        return Response(payload)
 
     @action(detail=True, methods=["post"], url_path="approve-for-hr")
     def approve_for_hr(self, request, pk=None):

@@ -297,29 +297,70 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         return Response(out, status=status.HTTP_201_CREATED)
 
     def perform_update(self, serializer):
-        assert_has_permission(self.request.user, ["hr.manage_employees"])
+        assert_has_permission(self.request.user, ["hr.manage_employees", "system.configure"])
         inst: Employee = serializer.instance
         new_unit = serializer.validated_data.get("primary_unit", inst.primary_unit)
         new_office = serializer.validated_data.get("office", inst.office)
         new_sched = serializer.validated_data.get("default_schedule", inst.default_schedule)
-        unit_changed = new_unit.id != inst.primary_unit_id or new_office.id != inst.office_id
+        office_changed = new_office.id != inst.office_id
+        unit_changed = new_unit.id != inst.primary_unit_id or office_changed
         sched_changed = (new_sched.id if new_sched else None) != inst.default_schedule_id
+
+        sync_raw = self.request.data.get("sync_existing_attendance")
+        sync_existing = True if sync_raw is None else str(sync_raw).lower() not in {"0", "false", "no"}
 
         directorate, section, subsection = resolve_unit_lineage(new_unit)
         updated = serializer.save(directorate=directorate, section=section, subsection=subsection)
+        recomputed_name = " ".join(p for p in [updated.first_name, updated.middle_name, updated.surname] if p)
+        if recomputed_name and recomputed_name != updated.full_name:
+            updated.full_name = recomputed_name
+            updated.save(update_fields=["full_name", "updated_at"])
+        if updated.user_id:
+            u = updated.user
+            u.full_name = updated.full_name
+            if updated.official_email:
+                u.email = updated.official_email
+            u.save(update_fields=["full_name", "email", "updated_at"])
 
         if unit_changed:
-            EmployeeAssignment.record_transfer(
-                employee=updated,
-                office=updated.office,
-                unit=updated.primary_unit,
-                job_title=updated.job_title,
-                position=updated.position,
-                reporting_manager=updated.reporting_manager,
-                effective_from=updated.assignment_effective_date or timezone.localdate(),
-                change_reason="Employee profile assignment updated",
-                actor=self.request.user,
-            )
+            if sync_existing:
+                from apps.biometrics.models import ExtractedAttendanceRecord
+                from apps.operations.models import AttendanceAnomaly, AttendanceDailySummary
+
+                EmployeeAssignment.objects.filter(employee=updated, effective_to__isnull=True).update(
+                    office=updated.office,
+                    organizational_unit=updated.primary_unit,
+                    job_title=updated.job_title,
+                )
+                AttendanceDailySummary.objects.filter(employee=updated).update(
+                    office=updated.office,
+                    organizational_unit=updated.primary_unit,
+                )
+                ExtractedAttendanceRecord.objects.filter(matched_employee=updated).update(
+                    resolved_office=updated.office,
+                    resolved_unit=updated.primary_unit,
+                    office_ambiguous=False,
+                )
+                if office_changed:
+                    AttendanceAnomaly.objects.filter(
+                        employee=updated, anomaly_type="AMBIGUOUS_OFFICE"
+                    ).exclude(status="RESOLVED").update(
+                        status="RESOLVED",
+                        hr_resolution_notes=f"Employee office updated to {updated.office.name}.",
+                        resolved_at=timezone.now(),
+                    )
+            else:
+                EmployeeAssignment.record_transfer(
+                    employee=updated,
+                    office=updated.office,
+                    unit=updated.primary_unit,
+                    job_title=updated.job_title,
+                    position=updated.position,
+                    reporting_manager=updated.reporting_manager,
+                    effective_from=updated.assignment_effective_date or timezone.localdate(),
+                    change_reason="Employee profile assignment updated",
+                    actor=self.request.user,
+                )
         if sched_changed and new_sched is not None:
             from apps.schedules.models import ScheduleAssignment
 
@@ -337,7 +378,270 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             target_type="Employee",
             target_id=updated.id,
             request=self.request,
+            after_state={
+                "personnel_no": updated.personnel_no,
+                "office": updated.office.code,
+                "unit": updated.primary_unit.code,
+                "sync_existing_attendance": sync_existing,
+            },
         )
+
+    def _delete_employees_safely(self, employees: list[Employee]) -> dict:
+        """
+        Safely delete Employee records while preserving the currently authenticated user
+        and any privileged admin User login accounts (detaching employee.user = None first
+        so administrators are never locked out), clearing unit/manager pointers, and leaving
+        ExtractedAttendanceRecord.matched_employee = NULL so re-importing a previous report
+        automatically backfills ONLY the real staff sharing those Personnel IDs.
+        """
+        from django.db import transaction
+        from apps.operations.models import AttendanceAnomaly
+
+        if not employees:
+            return {"deleted_count": 0, "deleted_personnel": [], "preserved_admin_logins": []}
+
+        emp_ids = [e.id for e in employees]
+        deleted_pnos = [e.personnel_no for e in employees]
+        preserved_logins: list[str] = []
+        disposable_user_ids: list[int] = []
+
+        with transaction.atomic():
+            OrganizationalUnit.objects.filter(head_employee_id__in=emp_ids).update(head_employee=None)
+            Employee.objects.filter(reporting_manager_id__in=emp_ids).update(reporting_manager=None)
+            EmployeeAssignment.objects.filter(reporting_manager_id__in=emp_ids).update(reporting_manager=None)
+            AttendanceAnomaly.objects.filter(employee_id__in=emp_ids).delete()
+
+            for emp in employees:
+                if emp.user_id:
+                    linked_user = emp.user
+                    has_privileged_role = linked_user.user_roles.exclude(role__code="EMPLOYEE").exists()
+                    keep_login = (
+                        linked_user.id == self.request.user.id
+                        or linked_user.is_superuser
+                        or linked_user.is_staff
+                        or has_privileged_role
+                    )
+                    emp.user = None
+                    emp.save(update_fields=["user", "updated_at"])
+                    if keep_login:
+                        preserved_logins.append(linked_user.username)
+                    else:
+                        disposable_user_ids.append(linked_user.id)
+
+            Employee.objects.filter(id__in=emp_ids).delete()
+            if disposable_user_ids:
+                from apps.core.models import User
+
+                User.objects.filter(id__in=disposable_user_ids).delete()
+
+        return {
+            "deleted_count": len(emp_ids),
+            "deleted_personnel": sorted(deleted_pnos),
+            "preserved_admin_logins": sorted(set(preserved_logins)),
+        }
+
+    def perform_destroy(self, instance: Employee):
+        assert_has_permission(self.request.user, ["hr.manage_employees", "system.configure"])
+        pno = instance.personnel_no
+        full_name = instance.full_name
+        emp_id = instance.id
+        res = self._delete_employees_safely([instance])
+        record_audit(
+            actor=self.request.user,
+            action="EMPLOYEE_DELETED",
+            module="EMPLOYEES",
+            target_type="Employee",
+            target_id=emp_id,
+            request=self.request,
+            after_state={"personnel_no": pno, "full_name": full_name, **res},
+        )
+
+    @action(detail=False, methods=["post"], url_path="purge-sample-data")
+    def purge_sample_data(self, request):
+        """
+        Deletes all seeded demo/sample Employee profiles (@dev.tbc.local) and the seeded
+        sample report (zkteco_filo_november_2026.pdf) while preserving admin login accounts
+        and all real uploaded reports. Optionally auto-backfills real employees from existing
+        uploaded reports if auto_backfill=true is passed, or leaves unlinked report rows ready
+        so re-uploading the previous report imports ONLY those missing IDs.
+        """
+        assert_has_permission(request.user, ["hr.manage_employees", "system.configure"])
+        from apps.biometrics.models import ExtractedAttendanceRecord, UploadedReport
+        from apps.biometrics.services import backfill_missing_employees_for_report
+        from apps.operations.models import AttendanceAnomaly, AttendanceDailySummary
+
+        sample_emps = list(
+            Employee.objects.filter(official_email__iendswith="@dev.tbc.local").select_related("user")
+        )
+        del_res = self._delete_employees_safely(sample_emps)
+
+        sample_reports = list(
+            UploadedReport.objects.filter(original_filename="zkteco_filo_november_2026.pdf")
+        )
+        deleted_sample_reports: list[str] = []
+        for sr in sample_reports:
+            deleted_sample_reports.append(sr.original_filename)
+            AttendanceDailySummary.objects.filter(source_report=sr).delete()
+            AttendanceAnomaly.objects.filter(source_report=sr).delete()
+            sr.delete()
+
+        auto_backfill = str(request.data.get("auto_backfill", "")).lower() in {"1", "true", "yes"}
+        backfilled_reports = []
+        if auto_backfill:
+            real_reports_with_gaps = (
+                UploadedReport.objects.filter(extracted_records__matched_employee__isnull=True)
+                .distinct()
+                .order_by("created_at")
+            )
+            for rep in real_reports_with_gaps:
+                bf = backfill_missing_employees_for_report(rep.id, request.user.id)
+                if bf["newly_created_count"] > 0 or bf["relinked_rows"] > 0:
+                    backfilled_reports.append(bf)
+
+        unlinked_pnos = sorted(
+            set(
+                ExtractedAttendanceRecord.objects.filter(matched_employee__isnull=True)
+                .values_list("personnel_no", flat=True)
+            )
+        )
+
+        payload = {
+            **del_res,
+            "deleted_sample_reports": deleted_sample_reports,
+            "unlinked_report_personnel": unlinked_pnos,
+            "backfilled_reports": backfilled_reports,
+        }
+        record_audit(
+            actor=request.user,
+            action="SAMPLE_DEMO_DATA_PURGED",
+            module="EMPLOYEES",
+            request=request,
+            after_state=payload,
+        )
+        return Response(payload)
+
+    @action(detail=False, methods=["post"], url_path="bulk-delete")
+    def bulk_delete(self, request):
+        assert_has_permission(request.user, ["hr.manage_employees", "system.configure"])
+        emp_ids = request.data.get("employee_ids") or []
+        if not isinstance(emp_ids, list) or not emp_ids:
+            return Response({"detail": "Provide a non-empty list of 'employee_ids'."}, status=400)
+        targets = list(Employee.objects.filter(id__in=emp_ids).select_related("user"))
+        res = self._delete_employees_safely(targets)
+        record_audit(
+            actor=request.user,
+            action="EMPLOYEES_BULK_DELETED",
+            module="EMPLOYEES",
+            request=request,
+            after_state=res,
+        )
+        return Response(res)
+
+    @action(detail=False, methods=["post"], url_path="bulk-update")
+    def bulk_update(self, request):
+        """
+        Bulk update Office (e.g. Mikocheni <-> Tazara), Organizational Unit, and/or
+        Default Schedule for selected employees, syncing existing attendance summaries
+        immediately by default so analytics and office breakdowns reflect corrections at once.
+        """
+        assert_has_permission(request.user, ["hr.manage_employees", "system.configure"])
+        from django.db import transaction
+        from apps.biometrics.models import ExtractedAttendanceRecord
+        from apps.operations.models import AttendanceAnomaly, AttendanceDailySummary
+        from apps.schedules.models import ScheduleAssignment, WorkSchedule
+
+        emp_ids = request.data.get("employee_ids") or []
+        if not isinstance(emp_ids, list) or not emp_ids:
+            return Response({"detail": "Provide a non-empty list of 'employee_ids'."}, status=400)
+
+        new_office_id = request.data.get("office")
+        new_unit_id = request.data.get("primary_unit")
+        new_sched_id = request.data.get("default_schedule")
+        sync_raw = request.data.get("sync_existing_attendance")
+        sync_existing = True if sync_raw is None else str(sync_raw).lower() not in {"0", "false", "no"}
+
+        new_office = Office.objects.filter(pk=new_office_id).first() if new_office_id else None
+        new_unit = OrganizationalUnit.objects.filter(pk=new_unit_id).first() if new_unit_id else None
+        new_sched = WorkSchedule.objects.filter(pk=new_sched_id).first() if new_sched_id else None
+
+        if not any([new_office, new_unit, new_sched]):
+            return Response(
+                {"detail": "Specify at least one field to update: 'office', 'primary_unit', or 'default_schedule'."},
+                status=400,
+            )
+
+        emp_qs = Employee.objects.filter(id__in=emp_ids)
+        target_ids = list(emp_qs.values_list("id", flat=True))
+        if not target_ids:
+            return Response({"updated_count": 0})
+
+        with transaction.atomic():
+            emp_updates: dict = {}
+            assign_updates: dict = {}
+            summary_updates: dict = {}
+            rec_updates: dict = {}
+
+            if new_office:
+                emp_updates["office"] = new_office
+                assign_updates["office"] = new_office
+                summary_updates["office"] = new_office
+                rec_updates["resolved_office"] = new_office
+                rec_updates["office_ambiguous"] = False
+
+            if new_unit:
+                directorate, section, subsection = resolve_unit_lineage(new_unit)
+                emp_updates["primary_unit"] = new_unit
+                emp_updates["directorate"] = directorate
+                emp_updates["section"] = section
+                emp_updates["subsection"] = subsection
+                assign_updates["organizational_unit"] = new_unit
+                summary_updates["organizational_unit"] = new_unit
+                rec_updates["resolved_unit"] = new_unit
+
+            if new_sched:
+                emp_updates["default_schedule"] = new_sched
+
+            emp_qs.update(**emp_updates)
+
+            if sync_existing and assign_updates:
+                EmployeeAssignment.objects.filter(
+                    employee_id__in=target_ids, effective_to__isnull=True
+                ).update(**assign_updates)
+                AttendanceDailySummary.objects.filter(employee_id__in=target_ids).update(**summary_updates)
+                ExtractedAttendanceRecord.objects.filter(matched_employee_id__in=target_ids).update(**rec_updates)
+                if new_office:
+                    AttendanceAnomaly.objects.filter(
+                        employee_id__in=target_ids, anomaly_type="AMBIGUOUS_OFFICE"
+                    ).exclude(status="RESOLVED").update(
+                        status="RESOLVED",
+                        hr_resolution_notes=f"Bulk office updated to {new_office.name}.",
+                        resolved_at=timezone.now(),
+                    )
+
+            if new_sched:
+                for emp in Employee.objects.filter(id__in=target_ids):
+                    ScheduleAssignment.assign_schedule(
+                        employee=emp,
+                        schedule=new_sched,
+                        effective_from=timezone.localdate(),
+                        actor=request.user,
+                        reason="Bulk default schedule update",
+                    )
+
+        payload = {
+            "updated_count": len(target_ids),
+            "office": new_office.name if new_office else None,
+            "primary_unit": new_unit.name if new_unit else None,
+            "default_schedule": new_sched.name if new_sched else None,
+        }
+        record_audit(
+            actor=request.user,
+            action="EMPLOYEES_BULK_UPDATED",
+            module="EMPLOYEES",
+            request=request,
+            after_state=payload,
+        )
+        return Response(payload)
 
     @action(detail=True, methods=["post"], url_path="transfer")
     def transfer(self, request, pk=None):
@@ -477,8 +781,16 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 return default
             return str(r_tuple[idx_c]).strip()
 
+        only_missing = str(request.data.get("only_missing", "")).lower() in {"1", "true", "yes"}
+        raw_pref_office = request.data.get("default_office_id")
+        pref_office = (
+            Office.objects.filter(pk=int(raw_pref_office)).first()
+            if raw_pref_office and str(raw_pref_office).isdigit()
+            else None
+        )
         default_office = (
-            Office.objects.filter(code__icontains="MIKOCHENI").first()
+            pref_office
+            or Office.objects.filter(code__icontains="MIKOCHENI").first()
             or Office.objects.filter(is_active=True).order_by("id").first()
         )
         hq_root = (
@@ -486,8 +798,17 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             or OrganizationalUnit.objects.order_by("id").first()
         )
 
+        # Prebuild exact + stripped numeric lookup so padded/unpadded IDs ('1' vs '000000001') match accurately
+        exact_emp_lookup: dict[str, Employee] = {}
+        stripped_emp_lookup: dict[str, list[Employee]] = {}
+        for e in Employee.objects.select_related("user").all():
+            exact_emp_lookup[e.personnel_no.strip()] = e
+            if e.personnel_no.strip().isdigit():
+                stripped_emp_lookup.setdefault(e.personnel_no.strip().lstrip("0") or "0", []).append(e)
+
         created_accounts = []
         updated_employees = []
+        skipped_existing = 0
         errors = []
 
         for idx, row in enumerate(rows[1:], start=2):
@@ -589,8 +910,16 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 except Exception:
                     pass
 
-            existing_emp = Employee.objects.filter(personnel_no=personnel_no).select_related("user").first()
+            existing_emp = exact_emp_lookup.get(personnel_no)
+            if existing_emp is None and personnel_no.isdigit():
+                cands = stripped_emp_lookup.get(personnel_no.lstrip("0") or "0", [])
+                if len(cands) == 1:
+                    existing_emp = cands[0]
+
             if existing_emp:
+                if only_missing:
+                    skipped_existing += 1
+                    continue
                 directorate, section, subsection = resolve_unit_lineage(unit)
                 existing_emp.first_name = first_name
                 existing_emp.middle_name = middle_name
@@ -633,6 +962,9 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 assignment_effective_date=eff_date,
                 actor=request.user,
             )
+            exact_emp_lookup[emp.personnel_no] = emp
+            if emp.personnel_no.isdigit():
+                stripped_emp_lookup.setdefault(emp.personnel_no.lstrip("0") or "0", []).append(emp)
             created_accounts.append(
                 {
                     "personnel_no": emp.personnel_no,
@@ -650,6 +982,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             after_state={
                 "imported_count": len(created_accounts),
                 "updated_count": len(updated_employees),
+                "skipped_existing_count": skipped_existing,
                 "error_count": len(errors),
             },
         )
@@ -657,6 +990,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             {
                 "imported_count": len(created_accounts),
                 "updated_count": len(updated_employees),
+                "skipped_existing_count": skipped_existing,
                 "provisioned_accounts": created_accounts,
                 "updated_employees": updated_employees,
                 "errors": errors,
@@ -667,11 +1001,13 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
 def _apply_alias_backfill(alias: DepartmentAlias) -> None:
     """
-    When a ZKTeco DepartmentAlias is linked to an OrganizationalUnit, immediately update
-    extracted biometric rows, reassign any auto-imported staff still in UNIT-ZK-IMPORTED
-    from that ZKTeco department, update their daily summaries, and resolve UNKNOWN_DEPARTMENT anomalies.
+    When a ZKTeco DepartmentAlias is linked to an OrganizationalUnit and/or Default Office,
+    immediately update extracted biometric rows, reassign auto-imported staff from that ZKTeco
+    department, update their daily summaries, and resolve UNKNOWN_DEPARTMENT / AMBIGUOUS_OFFICE anomalies.
     """
-    if not alias.organizational_unit_id or alias.status not in {"CONFIRMED", "PROPOSED"}:
+    if alias.status not in {"CONFIRMED", "PROPOSED"}:
+        return
+    if not alias.organizational_unit_id and not alias.default_office_id:
         return
 
     from apps.biometrics.models import ExtractedAttendanceRecord
@@ -679,39 +1015,69 @@ def _apply_alias_backfill(alias: DepartmentAlias) -> None:
     from .services import resolve_unit_lineage
 
     target_unit = alias.organizational_unit
+    target_office = alias.default_office
     src_label = alias.source_label.strip().upper()
 
-    ExtractedAttendanceRecord.objects.filter(source_department__iexact=src_label).update(
-        resolved_unit=target_unit
-    )
+    rec_updates: dict = {}
+    if target_unit:
+        rec_updates["resolved_unit"] = target_unit
+    if target_office:
+        rec_updates["resolved_office"] = target_office
+        rec_updates["office_ambiguous"] = False
+    if rec_updates:
+        ExtractedAttendanceRecord.objects.filter(source_department__iexact=src_label).update(**rec_updates)
 
-    emp_ids = list(
-        ExtractedAttendanceRecord.objects.filter(
-            source_department__iexact=src_label,
-            matched_employee__isnull=False,
-            matched_employee__primary_unit__code="UNIT-ZK-IMPORTED",
+    if target_unit:
+        emp_ids = list(
+            ExtractedAttendanceRecord.objects.filter(
+                source_department__iexact=src_label,
+                matched_employee__isnull=False,
+                matched_employee__primary_unit__code="UNIT-ZK-IMPORTED",
+            )
+            .values_list("matched_employee_id", flat=True)
+            .distinct()
         )
-        .values_list("matched_employee_id", flat=True)
-        .distinct()
-    )
-    if emp_ids:
-        directorate, section, subsection = resolve_unit_lineage(target_unit)
-        Employee.objects.filter(id__in=emp_ids).update(
-            primary_unit=target_unit,
-            directorate=directorate,
-            section=section,
-            subsection=subsection,
-        )
-        EmployeeAssignment.objects.filter(
-            employee_id__in=emp_ids,
-            organizational_unit__code="UNIT-ZK-IMPORTED",
-        ).update(organizational_unit=target_unit)
-        AttendanceDailySummary.objects.filter(
-            employee_id__in=emp_ids,
-            organizational_unit__code="UNIT-ZK-IMPORTED",
-        ).update(organizational_unit=target_unit)
+        if emp_ids:
+            directorate, section, subsection = resolve_unit_lineage(target_unit)
+            Employee.objects.filter(id__in=emp_ids).update(
+                primary_unit=target_unit,
+                directorate=directorate,
+                section=section,
+                subsection=subsection,
+            )
+            EmployeeAssignment.objects.filter(
+                employee_id__in=emp_ids,
+                organizational_unit__code="UNIT-ZK-IMPORTED",
+            ).update(organizational_unit=target_unit)
+            AttendanceDailySummary.objects.filter(
+                employee_id__in=emp_ids,
+                organizational_unit__code="UNIT-ZK-IMPORTED",
+            ).update(organizational_unit=target_unit)
 
-    if alias.status == "CONFIRMED":
+    if target_office:
+        dept_emp_ids = list(
+            ExtractedAttendanceRecord.objects.filter(
+                source_department__iexact=src_label,
+                matched_employee__isnull=False,
+            )
+            .values_list("matched_employee_id", flat=True)
+            .distinct()
+        )
+        if dept_emp_ids:
+            Employee.objects.filter(id__in=dept_emp_ids).update(office=target_office)
+            EmployeeAssignment.objects.filter(
+                employee_id__in=dept_emp_ids, effective_to__isnull=True
+            ).update(office=target_office)
+            AttendanceDailySummary.objects.filter(employee_id__in=dept_emp_ids).update(office=target_office)
+            AttendanceAnomaly.objects.filter(
+                employee_id__in=dept_emp_ids, anomaly_type="AMBIGUOUS_OFFICE"
+            ).exclude(status="RESOLVED").update(
+                status="RESOLVED",
+                hr_resolution_notes=f"Office updated via ZKTeco department '{src_label}' default office ({target_office.name}).",
+                resolved_at=timezone.now(),
+            )
+
+    if alias.status == "CONFIRMED" and target_unit:
         AttendanceAnomaly.objects.filter(
             anomaly_type="UNKNOWN_DEPARTMENT",
             description__icontains=f"'{src_label}'",

@@ -298,7 +298,17 @@ def execute_report_processing(
                 tazara_office = off
             for dev_id in off.device_identifiers or []:
                 device_office_map[str(dev_id).strip().upper()] = off
-        default_office = mikocheni_office or (active_offices[0] if active_offices else Office.objects.first())
+        preferred_office_id = (report.summary or {}).get("preferred_office_id")
+        preferred_office = (
+            next((o for o in active_offices if o.id == int(preferred_office_id)), None)
+            if preferred_office_id and str(preferred_office_id).isdigit()
+            else None
+        )
+        default_office = (
+            preferred_office
+            or mikocheni_office
+            or (active_offices[0] if active_offices else Office.objects.first())
+        )
 
         alias_cache: dict[str, DepartmentAlias] = {
             a.source_label: a
@@ -606,6 +616,7 @@ def execute_report_processing(
 
             report.status = "REQUIRES_VERIFICATION" if needs_verification else "PROCESSED"
             report.summary = {
+                "preferred_office_id": preferred_office.id if preferred_office else None,
                 "pages_processed": parsed.page_count,
                 "extraction_method": parsed.extraction_method,
                 "rows_extracted": len(records_to_create),
@@ -652,3 +663,162 @@ def execute_report_processing(
                 link_path="/uploads",
             )
         raise
+
+
+def backfill_missing_employees_for_report(
+    report_id: int,
+    triggered_by_id: Optional[int] = None,
+    default_office_id: Optional[int] = None,
+) -> dict:
+    """
+    Targeted re-import for an already-processed report (e.g., after sample/demo employees
+    were deleted): inspects ONLY unlinked ExtractedAttendanceRecord rows (matched_employee IS NULL),
+    auto-creates TBC employee profiles ONLY for missing Personnel Nos. without modifying or
+    duplicating any already-existing employees or their attendance records, and calculates
+    daily attendance summaries solely for the newly backfilled employees.
+    """
+    from apps.operations.engine import recalculate_attendance_for_period
+
+    report = UploadedReport.objects.get(pk=report_id)
+    actor = User.objects.filter(pk=triggered_by_id).first() if triggered_by_id else report.uploaded_by
+
+    unlinked_qs = ExtractedAttendanceRecord.objects.filter(
+        report=report,
+        matched_employee__isnull=True,
+    ).order_by("id")
+    unlinked_rows = list(unlinked_qs)
+    if not unlinked_rows:
+        return {
+            "report_id": report.id,
+            "newly_created_count": 0,
+            "newly_created_personnel": [],
+            "relinked_rows": 0,
+        }
+
+    active_offices = list(Office.objects.filter(is_active=True).order_by("id"))
+    device_office_map: dict[str, Office] = {}
+    mikocheni_office: Optional[Office] = None
+    tazara_office: Optional[Office] = None
+    for off in active_offices:
+        if "MIKOCHENI" in off.code.upper() or "MIKOCHENI" in off.name.upper():
+            mikocheni_office = off
+        if "TAZARA" in off.code.upper() or "TAZARA" in off.name.upper():
+            tazara_office = off
+        for dev_id in off.device_identifiers or []:
+            device_office_map[str(dev_id).strip().upper()] = off
+
+    pref_id = default_office_id or (report.summary or {}).get("preferred_office_id")
+    pref_office = (
+        next((o for o in active_offices if o.id == int(pref_id)), None)
+        if pref_id and str(pref_id).isdigit()
+        else None
+    )
+    default_office = (
+        pref_office
+        or mikocheni_office
+        or (active_offices[0] if active_offices else Office.objects.first())
+    )
+
+    alias_cache: dict[str, DepartmentAlias] = {
+        a.source_label: a
+        for a in DepartmentAlias.objects.select_related("organizational_unit", "default_office").all()
+    }
+
+    with transaction.atomic():
+        exact_emp_map, stripped_emp_map = _build_employee_lookup()
+        missing_specs: dict[str, dict] = {}
+        for r in unlinked_rows:
+            pno = (r.personnel_no or "").strip()
+            if not pno:
+                continue
+            emp = exact_emp_map.get(pno)
+            if emp is None and pno.isdigit():
+                cands = stripped_emp_map.get(pno.lstrip("0") or "0", [])
+                if len(cands) == 1:
+                    emp = cands[0]
+            if emp is None and pno not in missing_specs:
+                missing_specs[pno] = {
+                    "source_department": (r.source_department or "").strip().upper(),
+                    "source_first_name": (r.source_first_name or "").strip(),
+                    "source_device_id": (r.source_device_id or "").strip().upper(),
+                }
+            elif emp is None and pno in missing_specs:
+                if not missing_specs[pno]["source_first_name"] and r.source_first_name:
+                    missing_specs[pno]["source_first_name"] = r.source_first_name.strip()
+                if not missing_specs[pno]["source_department"] and r.source_department:
+                    missing_specs[pno]["source_department"] = r.source_department.strip().upper()
+
+        created_emps: list[Employee] = []
+        created_pnos: list[str] = []
+        if missing_specs and default_office is not None:
+            eff_start = min(report.reporting_period_start or timezone.localdate(), date(2025, 1, 1))
+            created_emps, created_pnos = _auto_provision_missing_employees(
+                missing_specs=missing_specs,
+                alias_cache=alias_cache,
+                device_office_map=device_office_map,
+                default_office=default_office,
+                tazara_office=tazara_office,
+                mikocheni_office=mikocheni_office,
+                effective_start=eff_start,
+                actor=actor,
+            )
+            for ne in created_emps:
+                exact_emp_map[ne.personnel_no] = ne
+                norm_num = ne.personnel_no.lstrip("0") or "0"
+                stripped_emp_map.setdefault(norm_num, []).append(ne)
+
+        affected_emps_by_id: dict[int, Employee] = {}
+        rows_to_update: list[ExtractedAttendanceRecord] = []
+        for r in unlinked_rows:
+            pno = (r.personnel_no or "").strip()
+            emp = exact_emp_map.get(pno)
+            if emp is None and pno.isdigit():
+                cands = stripped_emp_map.get(pno.lstrip("0") or "0", [])
+                if len(cands) == 1:
+                    emp = cands[0]
+            if emp is not None:
+                r.matched_employee = emp
+                if not r.resolved_unit_id:
+                    r.resolved_unit = emp.primary_unit
+                r.resolved_office = emp.office
+                rows_to_update.append(r)
+                affected_emps_by_id[emp.id] = emp
+
+        if rows_to_update:
+            ExtractedAttendanceRecord.objects.bulk_update(
+                rows_to_update,
+                ["matched_employee", "resolved_unit", "resolved_office"],
+                batch_size=500,
+            )
+
+        if affected_emps_by_id and report.reporting_period_start and report.reporting_period_end:
+            recalculate_attendance_for_period(
+                start_date=report.reporting_period_start,
+                end_date=report.reporting_period_end,
+                employees=list(affected_emps_by_id.values()),
+                source_report=report,
+            )
+
+        summary = dict(report.summary or {})
+        distinct_matched = (
+            ExtractedAttendanceRecord.objects.filter(report=report, matched_employee__isnull=False)
+            .values("matched_employee_id")
+            .distinct()
+            .count()
+        )
+        summary["matched_employees"] = distinct_matched
+        summary["backfilled_employees"] = len(created_pnos)
+        summary["backfilled_personnel"] = sorted(created_pnos)
+        prev_auto = set(summary.get("auto_created_personnel") or []) | set(created_pnos)
+        summary["auto_created_personnel"] = sorted(prev_auto)
+        summary["auto_created_employees"] = len(prev_auto)
+        report.summary = summary
+        report.save(update_fields=["summary", "updated_at"])
+
+    return {
+        "report_id": report.id,
+        "newly_created_count": len(created_pnos),
+        "newly_created_personnel": sorted(created_pnos),
+        "relinked_rows": len(rows_to_update),
+    }
+

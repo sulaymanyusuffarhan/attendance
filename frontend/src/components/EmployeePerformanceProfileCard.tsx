@@ -12,9 +12,10 @@ import {
   Legend,
   Cell,
 } from "recharts";
-import { CalendarRange, Award, Clock, AlertTriangle, X } from "lucide-react";
+import { CalendarRange, Award, Clock, AlertTriangle, Calculator, Edit3, X } from "lucide-react";
 import { statusChipClass } from "@/lib/api";
 import { TablePagination, useClientPagination } from "@/components/TablePagination";
+import { ScoreMethodologyModal } from "@/components/ScoreMethodologyModal";
 
 export interface ProfileRangeQuery {
   mode: "month" | "range";
@@ -29,6 +30,7 @@ interface Props {
   availablePeriods?: any[];
   rangeQuery: ProfileRangeQuery;
   onChangeRange: (next: ProfileRangeQuery) => void;
+  onEditEmployee?: () => void;
   onClose?: () => void;
 }
 
@@ -77,10 +79,13 @@ export function EmployeePerformanceProfileCard({
   availablePeriods = [],
   rangeQuery,
   onChangeRange,
+  onEditEmployee,
   onClose,
 }: Props) {
   const [draftStart, setDraftStart] = useState(rangeQuery.startDate);
   const [draftEnd, setDraftEnd] = useState(rangeQuery.endDate);
+  const [showFormulaBreakdown, setShowFormulaBreakdown] = useState(false);
+  const [showMethodologyModal, setShowMethodologyModal] = useState(false);
 
   const emp = profileData?.employee || {};
   const perf = profileData?.performance_summary || {};
@@ -161,12 +166,28 @@ export function EmployeePerformanceProfileCard({
           </p>
         </div>
 
-        {onClose && (
-          <button className="btn btn-outlined btn-sm" onClick={onClose}>
-            <X size={14} /> Close Profile
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-tonal btn-sm"
+            onClick={() => setShowFormulaBreakdown((v) => !v)}
+          >
+            <Calculator size={14} /> {showFormulaBreakdown ? "Hide Score Math" : "How Score Is Calculated"}
           </button>
-        )}
+          {onEditEmployee && (
+            <button type="button" className="btn btn-outlined btn-sm" onClick={onEditEmployee}>
+              <Edit3 size={14} /> Edit Office / Profile
+            </button>
+          )}
+          {onClose && (
+            <button className="btn btn-outlined btn-sm" onClick={onClose}>
+              <X size={14} /> Close Profile
+            </button>
+          )}
+        </div>
       </div>
+
+      <ScoreMethodologyModal open={showMethodologyModal} onClose={() => setShowMethodologyModal(false)} />
 
       {/* Flexible Date Range & Month Controls */}
       <div
@@ -417,6 +438,65 @@ export function EmployeePerformanceProfileCard({
           </div>
         </div>
       </div>
+
+      {/* Live Per-Employee Score Math Breakdown */}
+      {showFormulaBreakdown && perf.has_evaluated_activity && (
+        <div
+          style={{
+            background: "#f8fafc",
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            padding: "14px 16px",
+            marginBottom: 18,
+            fontSize: 12.5,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+            <strong style={{ color: "#0b3d91", fontSize: 13.5 }}>
+              Exact Score Calculation for {emp.full_name} ({profileData?.date_range?.label})
+            </strong>
+            <button type="button" className="btn btn-outlined btn-sm" onClick={() => setShowMethodologyModal(true)}>
+              Full Institutional Formula Guide
+            </button>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 10 }}>
+            <div style={{ background: "#ffffff", padding: 10, borderRadius: 8, border: "1px solid #e2e8f0" }}>
+              <div style={{ fontWeight: 700, color: "#15803d" }}>1. Attendance % = {perf.attendance_rate}%</div>
+              <div style={{ color: "#475569", marginTop: 4 }}>
+                Accounted Days ({perf.accounted_days}) ÷ Actionable Days ({perf.actionable_days}) × 100
+              </div>
+              <div style={{ color: "#64748b", fontSize: 11.5, marginTop: 3 }}>
+                Effective Attendance (with 70% single-scan credit on {perf.incomplete_biometric_days} day(s)):{" "}
+                <strong>{perf.formula_breakdown?.effective_attendance_rate ?? perf.attendance_rate}%</strong>
+              </div>
+            </div>
+            <div style={{ background: "#ffffff", padding: 10, borderRadius: 8, border: "1px solid #e2e8f0" }}>
+              <div style={{ fontWeight: 700, color: "#0369a1" }}>2. Punctuality % = {perf.punctuality_rate}%</div>
+              <div style={{ color: "#475569", marginTop: 4 }}>
+                (On-Time {perf.on_time_days} + Official Duty {perf.official_duty_days}) ÷ Attended Workdays (
+                {perf.attended_work_days ?? (perf.on_time_days + perf.late_days + (perf.early_only_days || 0) + perf.official_duty_days)}) × 100
+              </div>
+            </div>
+            <div style={{ background: "#ffffff", padding: 10, borderRadius: 8, border: "1px solid #e2e8f0" }}>
+              <div style={{ fontWeight: 700, color: "#334155" }}>
+                3. Biometric Scan Completion = {perf.biometric_completion_rate}%
+              </div>
+              <div style={{ color: "#475569", marginTop: 4 }}>
+                Complete 2-Punch Days ({perf.complete_biometric_days}) ÷ Any Biometric Scan Days ({perf.any_biometric_days}) × 100
+              </div>
+            </div>
+            <div style={{ background: "#fffbeb", padding: 10, borderRadius: 8, border: "1px solid #fde68a" }}>
+              <div style={{ fontWeight: 700, color: "#92400e" }}>
+                4. Composite Performance Score = {perf.performance_score}%
+              </div>
+              <div style={{ color: "#78350f", marginTop: 4, fontFamily: "monospace", fontSize: 11.5 }}>
+                (0.55 × {perf.formula_breakdown?.effective_attendance_rate ?? perf.attendance_rate}%) + (0.30 × {perf.punctuality_rate}%) + (0.15 × {perf.biometric_completion_rate}%) +{" "}
+                {perf.formula_breakdown?.weekend_bonus ?? 0} bonus − {perf.formula_breakdown?.lateness_penalty ?? 0} late pen.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Rich Visualizations for the Selected Range */}
       {dailyRecords.length > 0 && (
