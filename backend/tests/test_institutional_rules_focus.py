@@ -834,5 +834,203 @@ def test_flexible_date_ranges_visualizations_and_employee_department_performance
     assert "Performance Score (%)" in rep_res.data["columns"]
 
 
+@pytest.mark.django_db
+def test_purge_sample_employees_differential_reimport_and_editable_offices(base_institution):
+    """
+    Verifies all 4 operational requirements:
+    1. Seeded sample employees (@dev.tbc.local) can be purged safely without locking out
+       admin login accounts linked to sample profiles.
+    2. Re-importing a previously uploaded ZKTeco PDF (or Excel/CSV with only_missing=true)
+       imports ONLY the missing employee IDs that previously collided with sample employees,
+       without duplicating or overwriting already-imported real employees.
+    3. Employee Office (Mikocheni <-> Tazara) can be edited individually or in bulk, syncing
+       existing attendance summaries immediately, and default_office_id is respected on upload.
+    4. Employee profile returns explicit formula_breakdown for live score explanation.
+    """
+    import fitz
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from apps.biometrics.models import ExtractedAttendanceRecord
+    from apps.organization.models import Employee
+    from tests.conftest import create_ready_role_user, make_authenticated_client
+
+    mik = base_institution["org"]["mikocheni"]
+    taz = base_institution["org"]["tazara"]
+    units = base_institution["org"]["units"]
+    sched_d = base_institution["schedules"]["SCHED_D"]
+
+    # Create sample employees (000000001 IT_ADMIN, 000000002 HR_ADMIN, 000000015 ordinary sample employee)
+    it_emp, it_user = create_ready_role_user(
+        personnel_no="000000001",
+        first_name="Baraka",
+        surname="Kileo",
+        office=mik,
+        unit=units["SEC-ICT"],
+        schedule=sched_d,
+        role_code=Role.IT_ADMIN,
+    )
+    it_emp.official_email = "baraka.kileo@dev.tbc.local"
+    it_emp.save(update_fields=["official_email"])
+
+    hr_emp, hr_user = create_ready_role_user(
+        personnel_no="000000002",
+        first_name="Neema",
+        surname="Mwakasege",
+        office=mik,
+        unit=units["SEC-HRM"],
+        schedule=sched_d,
+        role_code=Role.HR_ADMIN,
+    )
+    hr_emp.official_email = "neema.mwakasege@dev.tbc.local"
+    hr_emp.save(update_fields=["official_email"])
+
+    lib_emp, _ = create_ready_role_user(
+        personnel_no="000000015",
+        first_name="Faraja",
+        surname="Mwangosi",
+        office=taz,
+        unit=units["UNIT-LIBRARY"],
+        schedule=sched_d,
+        role_code=Role.EMPLOYEE,
+    )
+    lib_emp.official_email = "faraja.mwangosi@dev.tbc.local"
+    lib_emp.save(update_fields=["official_email"])
+
+    # Build a real ZKTeco PDF containing IDs '1', '2', '15' (which collide with sample IDs!)
+    # PLUS real non-colliding IDs '201' and '202' (which have no Office column, so default to Mikocheni)
+    doc = fitz.open()
+    page = doc.new_page(width=720, height=420)
+    page.insert_text((40, 45), "First In Last Out", fontsize=14)
+    page.insert_text((40, 65), "2026-11-16 - 2026-11-17", fontsize=11)
+    cols_x = [40, 160, 250, 360, 460, 540]
+    headers = ["Department", "Personnel No.", "First Name", "Date", "First In", "Last Out"]
+    for x, h in zip(cols_x, headers):
+        page.insert_text((x, 85), h, fontsize=10)
+    rows = [
+        ("ICT", "1", "RealOne Musa", "2026-11-16", "07:50", "17:05"),
+        ("HR", "2", "RealTwo Asha", "2026-11-16", "07:55", "17:02"),
+        ("LIBRARY", "15", "RealFifteen Juma", "2026-11-16", "08:00", "17:00"),
+        ("MARKETING", "201", "Halima Soko", "2026-11-16", "07:45", "17:10"),
+        ("MARKETING", "202", "Kassim Doto", "2026-11-16", "08:25", "17:05"),
+    ]
+    y = 108
+    for r in rows:
+        for x, val in zip(cols_x, r):
+            page.insert_text((x, y), val, fontsize=10)
+        y += 18
+    real_pdf_bytes = doc.tobytes()
+    doc.close()
+
+    it_client = make_authenticated_client(it_user)
+    hr_client = make_authenticated_client(hr_user)
+
+    # Upload the real PDF initially: '201' and '202' get created at Mikocheni; '1','2','15' hit sample employees!
+    up1 = it_client.post(
+        "/api/biometrics/reports/upload/",
+        {"file": SimpleUploadedFile("tbc_real_nov_2026.pdf", real_pdf_bytes, content_type="application/pdf")},
+        format="multipart",
+    )
+    assert up1.status_code == 201
+    emp_201 = Employee.objects.get(personnel_no="201")
+    emp_202 = Employee.objects.get(personnel_no="202")
+    assert emp_201.office == mik
+    assert emp_202.office == mik
+
+    # Edit 201's Office from Mikocheni -> Tazara via PATCH and verify AttendanceDailySummary syncs immediately
+    patch_201 = hr_client.patch(
+        f"/api/organization/employees/{emp_201.id}/",
+        {"office": taz.id, "first_name": "Halima", "surname": "Soko-Edited", "sync_existing_attendance": True},
+        format="json",
+    )
+    assert patch_201.status_code == 200
+    emp_201.refresh_from_db()
+    assert emp_201.office == taz
+    assert emp_201.full_name == "Halima Soko-Edited"
+    assert AttendanceDailySummary.objects.filter(employee=emp_201, office=taz).count() >= 1
+    assert ExtractedAttendanceRecord.objects.filter(matched_employee=emp_201, resolved_office=taz).count() == 1
+
+    # Bulk-update 202's Office to Tazara too
+    bulk_res = hr_client.post(
+        "/api/organization/employees/bulk-update/",
+        {"employee_ids": [emp_202.id], "office": taz.id},
+        format="json",
+    )
+    assert bulk_res.status_code == 200
+    emp_202.refresh_from_db()
+    assert emp_202.office == taz
+    assert AttendanceDailySummary.objects.filter(employee=emp_202, office=taz).count() >= 1
+
+    # Verify formula_breakdown is exposed on employee profile
+    prof_201 = hr_client.get(f"/api/operations/employee-profile/{emp_201.id}/?start_date=2026-11-16&end_date=2026-11-17")
+    assert prof_201.status_code == 200
+    fb = prof_201.data["performance_summary"]["formula_breakdown"]
+    assert "attendance_component" in fb
+    assert "punctuality_component" in fb
+    assert "completion_component" in fb
+
+    # Now purge sample employees AS hr_user (whose own Employee profile was 000000002!)
+    purge_res = hr_client.post("/api/organization/employees/purge-sample-data/", {}, format="json")
+    assert purge_res.status_code == 200
+    assert purge_res.data["deleted_count"] == 3
+    assert set(purge_res.data["deleted_personnel"]) == {"000000001", "000000002", "000000015"}
+    assert "neema.mwakasege" in purge_res.data["preserved_admin_logins"]
+    assert "baraka.kileo" in purge_res.data["preserved_admin_logins"]
+
+    # Confirm hr_user is NOT locked out and can still access protected endpoints!
+    still_auth = hr_client.get("/api/organization/employees/")
+    assert still_auth.status_code == 200
+
+    # Re-upload the EXACT SAME previous PDF report (with default_office_id=Tazara for newly backfilled staff):
+    # Must NOT return 409, must NOT touch/duplicate 201 & 202, and must ONLY import missing IDs 1, 2, 15!
+    up2 = it_client.post(
+        "/api/biometrics/reports/upload/",
+        {
+            "file": SimpleUploadedFile("tbc_real_nov_2026.pdf", real_pdf_bytes, content_type="application/pdf"),
+            "default_office_id": str(taz.id),
+        },
+        format="multipart",
+    )
+    assert up2.status_code == 200
+    bf = up2.data["backfill_result"]
+    assert bf["newly_created_count"] == 3
+    assert set(bf["newly_created_personnel"]) == {"1", "15", "2"}
+
+    # Verify real employees 1, 2, 15 now exist with their real names from the PDF (and Tazara default office)
+    real_1 = Employee.objects.get(personnel_no="1")
+    real_2 = Employee.objects.get(personnel_no="2")
+    real_15 = Employee.objects.get(personnel_no="15")
+    assert "RealOne" in real_1.full_name
+    assert "RealTwo" in real_2.full_name
+    assert "RealFifteen" in real_15.full_name
+    assert real_1.office == taz
+
+    # Verify 201 was NEVER overwritten or duplicated — manual edit 'Halima Soko-Edited' is intact!
+    assert Employee.objects.count() == 5
+    emp_201.refresh_from_db()
+    assert emp_201.full_name == "Halima Soko-Edited"
+    assert emp_201.office == taz
+
+    # Also verify CSV re-import with only_missing=true skips existing IDs and imports ONLY missing ID '305'
+    csv_data = (
+        "Personnel No.,First Name,Middle Name,Surname,Email,Phone,Office,Unit,Title\n"
+        "201,ShouldNotOverwrite,,Name,,,Mikocheni,MARKETING,Officer\n"
+        "305,Zainab,,Kondo,,,Tazara,SEC-HRM,HR Officer\n"
+    ).encode("utf-8")
+    csv_res = hr_client.post(
+        "/api/organization/employees/import-excel/",
+        {
+            "file": SimpleUploadedFile("roster.csv", csv_data, content_type="text/csv"),
+            "only_missing": "true",
+        },
+        format="multipart",
+    )
+    assert csv_res.status_code == 201
+    assert csv_res.data["imported_count"] == 1
+    assert csv_res.data["skipped_existing_count"] == 1
+    emp_201.refresh_from_db()
+    assert emp_201.full_name == "Halima Soko-Edited"
+    assert Employee.objects.get(personnel_no="305").office == taz
+
+
+
 
 

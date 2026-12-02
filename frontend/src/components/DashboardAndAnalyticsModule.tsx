@@ -23,6 +23,7 @@ import {
   Trophy,
   AlertTriangle,
   CalendarRange,
+  Calculator,
 } from "lucide-react";
 import { apiFetch, unwrapList } from "@/lib/api";
 import { UserProfile } from "@/lib/types";
@@ -31,6 +32,7 @@ import {
   EmployeePerformanceProfileCard,
   ProfileRangeQuery,
 } from "@/components/EmployeePerformanceProfileCard";
+import { ScoreMethodologyModal } from "@/components/ScoreMethodologyModal";
 
 interface Props {
   user: UserProfile;
@@ -119,6 +121,7 @@ export function DashboardAndAnalyticsModule({
   const [empRankTab, setEmpRankTab] = useState<"all_desc" | "best" | "underperforming">("all_desc");
   const [empSortBy, setEmpSortBy] = useState<string>("score_desc");
   const [employeeSearch, setEmployeeSearch] = useState<string>("");
+  const [showMethodologyModal, setShowMethodologyModal] = useState<boolean>(false);
 
   // Department / Section Ranking & Filtering Controls
   const [deptRankTab, setDeptRankTab] = useState<"all_desc" | "best" | "underperforming">("all_desc");
@@ -481,11 +484,15 @@ export function DashboardAndAnalyticsModule({
                 Reset Filters
               </button>
             )}
+            <button type="button" className="btn btn-tonal btn-sm" onClick={() => setShowMethodologyModal(true)}>
+              <Calculator size={13} /> How Scores Are Calculated
+            </button>
             <button className="btn btn-tonal btn-sm" onClick={loadAnalytics}>
               <RefreshCw size={13} /> Refresh
             </button>
           </div>
         </div>
+        <ScoreMethodologyModal open={showMethodologyModal} onClose={() => setShowMethodologyModal(false)} />
 
         {availablePeriods.length > 0 && (
           <div

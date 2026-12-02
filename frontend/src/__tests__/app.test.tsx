@@ -3,6 +3,7 @@ import { render, screen } from "@testing-library/react";
 import { getVisibleNavItems, MAIN_NAVIGATION } from "@/lib/navigation";
 import { statusChipClass } from "@/lib/api";
 import { LoginScreen, ForcePasswordChangeScreen } from "@/components/AuthGate";
+import { ScoreMethodologyModal } from "@/components/ScoreMethodologyModal";
 import { UserProfile } from "@/lib/types";
 
 const mockEmployeeUser: UserProfile = {
@@ -110,5 +111,15 @@ describe("TBC-AIHRMS Frontend Navigation, Security Gates & UI Helpers", () => {
     expect(statusChipClass("IDENTICAL_TIMESTAMPS")).toBe("chip chip-warning");
     expect(statusChipClass("OFFICIAL_DUTY")).toBe("chip chip-info");
     expect(statusChipClass("ON_TIME")).toBe("chip chip-success");
+  });
+
+  it("renders ScoreMethodologyModal explaining Attendance %, Punctuality %, and Composite Performance Score formulas", () => {
+    render(<ScoreMethodologyModal open={true} onClose={() => {}} />);
+    expect(
+      screen.getByText(/How Performance Score, Attendance % & Punctuality % Are Calculated/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/55% Weight — Effective Attendance %/i)).toBeInTheDocument();
+    expect(screen.getByText(/30% Weight — Punctuality %/i)).toBeInTheDocument();
+    expect(screen.getByText(/15% Weight — Biometric Scan Completion %/i)).toBeInTheDocument();
   });
 });

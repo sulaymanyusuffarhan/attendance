@@ -247,14 +247,17 @@ def compute_performance_metrics(raw: dict[str, int] | None) -> dict[str, Any]:
     else:
         biometric_completion_rate = 0.0
 
-    weekend_bonus = min(3.0, st["weekend_duty_days"] * 0.75)
-    lateness_penalty = min(5.0, st["late_minutes"] / 60.0)
+    weekend_bonus = round(min(3.0, st["weekend_duty_days"] * 0.75), 2)
+    lateness_penalty = round(min(5.0, st["late_minutes"] / 60.0), 2)
+    attendance_component = round(0.55 * effective_attendance, 2)
+    punctuality_component = round(0.30 * punctuality_rate, 2)
+    completion_component = round(0.15 * biometric_completion_rate, 2)
     raw_score = (
         0.55 * effective_attendance
         + 0.30 * punctuality_rate
         + 0.15 * biometric_completion_rate
-        + weekend_bonus
-        - lateness_penalty
+        + (min(3.0, st["weekend_duty_days"] * 0.75))
+        - (min(5.0, st["late_minutes"] / 60.0))
     )
     performance_score = round(min(100.0, max(0.0, raw_score)), 1)
 
@@ -282,6 +285,8 @@ def compute_performance_metrics(raw: dict[str, int] | None) -> dict[str, Any]:
         **st,
         "actionable_days": actionable_days,
         "accounted_days": accounted_days,
+        "attended_work_days": attended_work_days,
+        "effective_attendance_rate": round(effective_attendance, 1),
         "worked_hours": worked_hours,
         "has_evaluated_activity": True,
         "attendance_rate": attendance_rate,
@@ -290,6 +295,14 @@ def compute_performance_metrics(raw: dict[str, int] | None) -> dict[str, Any]:
         "performance_score": performance_score,
         "performance_tier": tier,
         "attention_reasons": reasons,
+        "formula_breakdown": {
+            "effective_attendance_rate": round(effective_attendance, 1),
+            "attendance_component": attendance_component,
+            "punctuality_component": punctuality_component,
+            "completion_component": completion_component,
+            "weekend_bonus": weekend_bonus,
+            "lateness_penalty": lateness_penalty,
+        },
     }
 
 

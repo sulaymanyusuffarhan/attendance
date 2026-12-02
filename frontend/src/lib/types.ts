@@ -69,6 +69,7 @@ export interface EmployeeRecord {
   default_schedule_name: string | null;
   default_schedule_code: string | null;
   assignment_effective_date: string;
+  is_sample_demo?: boolean;
 }
 
 export type NavSectionId =
